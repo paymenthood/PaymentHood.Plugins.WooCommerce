@@ -13,75 +13,205 @@ class PaymentHood_App_Service
         $this->logger = $logger;
     }
 
-    public function get_token(string $license_id, string $authorization_code)
+    /**
+     * Completes a connect the store's admin started: trades the console's connection
+     * code, together with the secret behind this store's challenge, for the project
+     * and a key of each of its two apps.
+     *
+     * Neither the code nor the secret nor anything of the answer's body is logged or
+     * put in an error message: the body holds the apps' keys. Every error message
+     * below is one of this plugin's own sentences.
+     *
+     * @return array|WP_Error What a connect stores, keyed as the settings are:
+     *                        project_id, project_name, and for sandbox_ and live_
+     *                        each app_id, token and webhook_signing_secret.
+     */
+    public function connect_project(string $project_id, string $authorization_code, string $code_verifier)
     {
-        $this->log('Start getting token', 'info');
+        $this->log('Start connecting to project. ProjectId: ' . $project_id, 'info');
 
-        $response = wp_remote_get(
-            $this->base_url . '/api/licenses/' . rawurlencode($license_id),
+        $response = wp_remote_post(
+            $this->base_url . '/api/projects/' . rawurlencode($project_id) . '/connections',
             array(
                 'timeout' => 20,
+                // The request carries a connection code and the answer carries keys:
+                // neither follows a redirect to wherever it points.
+                'redirection' => 0,
                 'headers' => array(
                     'Authorization' => 'Bearer ' . $authorization_code,
+                    'Content-Type' => 'application/json',
+                    'Accept' => 'application/json',
                 ),
+                'body' => wp_json_encode(array('codeVerifier' => $code_verifier)),
             )
         );
+
+        if (is_wp_error($response)) {
+            $this->log('PaymentHood could not be reached to connect', 'error', array(
+                'project_id' => $project_id,
+                'error' => $response->get_error_message(),
+            ));
+
+            return new WP_Error(
+                'connect_unreachable',
+                __( 'The store’s server could not reach PaymentHood. Please try again in a moment.', 'paymenthood' )
+            );
+        }
 
         $status_code = wp_remote_retrieve_response_code($response);
         $body = json_decode(wp_remote_retrieve_body($response), true);
 
-        if (is_wp_error($response) || $status_code !== 200) {
-            $this->log('Error in getting token', 'error', array(
+        if ($status_code !== 200) {
+            $error_type = $this->get_error_type_name($body);
+
+            $this->log('PaymentHood refused the connect', 'error', array(
+                'project_id' => $project_id,
                 'status_code' => $status_code,
-                'body' => $body,
+                'error_type' => $error_type,
+            ));
+
+            if ($status_code === 400 && str_ends_with($error_type, 'ProjectClosedException')) {
+                return new WP_Error(
+                    'connect_project_closed',
+                    __( 'This project is closed. Start again and choose another project.', 'paymenthood' )
+                );
+            }
+
+            if ($status_code === 401) {
+                return new WP_Error(
+                    'connect_code_expired',
+                    __( 'The connection code ran out of time. Start again from the PaymentHood settings.', 'paymenthood' )
+                );
+            }
+
+            if ($status_code === 403) {
+                return new WP_Error(
+                    'connect_code_refused',
+                    __( 'PaymentHood did not accept this connection request. Start again from the PaymentHood settings.', 'paymenthood' )
+                );
+            }
+
+            return new WP_Error(
+                'connect_failed',
+                sprintf(
+                    /* translators: %d: HTTP status code. */
+                    __( 'PaymentHood could not complete the connection (HTTP %d). Please try again.', 'paymenthood' ),
+                    (int) $status_code
+                )
+            );
+        }
+
+        $connection = $this->read_project_connection($body, $project_id);
+
+        if ($connection === null) {
+            $this->log('PaymentHood answered the connect with something unexpected', 'error', array(
+                'project_id' => $project_id,
             ));
 
             return new WP_Error(
-                'error_getting_token',
-                is_array($body) ? wp_json_encode($body) : (string) $body
+                'connect_invalid_answer',
+                __( 'PaymentHood’s answer was not what the plugin expected, so nothing was saved. Please try again.', 'paymenthood' )
             );
         }
 
-        $sandbox_app_id = '';
-        $sandbox_token = '';
-        $live_app_id = '';
-        $live_token = '';
+        return $connection;
+    }
 
-        foreach ($body as $item) {
-            if (!empty($item['isSandbox'])) {
-                $sandbox_app_id = $item['appId'] ?? '';
-                $sandbox_token = $item['authorizationCode'] ?? '';
-                continue;
+    /**
+     * Reads the answer of a connect, whole or not at all: the project that was asked
+     * for, and exactly one sandbox app and one live app, each with an id and a key.
+     *
+     * @param mixed $body The decoded answer.
+     * @return array|null Null when anything is missing, doubled or of the wrong kind.
+     */
+    private function read_project_connection($body, string $requested_project_id): ?array
+    {
+        if (!is_array($body) || !isset($body['apps']) || !is_array($body['apps'])) {
+            return null;
+        }
+
+        $project_id = $this->read_connection_value($body['projectId'] ?? null);
+
+        if ($project_id === '' || strcasecmp($project_id, $requested_project_id) !== 0) {
+            return null;
+        }
+
+        $connection = array(
+            'project_id' => $project_id,
+            // A name is only shown, so it is cleaned instead of refused.
+            'project_name' => isset($body['projectName']) && is_string($body['projectName'])
+                ? sanitize_text_field($body['projectName'])
+                : '',
+        );
+        $environments = array();
+
+        foreach ($body['apps'] as $app) {
+            if (!is_array($app) || !isset($app['isSandbox']) || !is_bool($app['isSandbox'])) {
+                return null;
             }
 
-            $live_app_id = $item['appId'] ?? '';
-            $live_token = $item['authorizationCode'] ?? '';
+            $environment = $app['isSandbox'] ? 'sandbox' : 'live';
+
+            if (isset($environments[$environment])) {
+                return null;
+            }
+
+            $app_id = $this->read_connection_value($app['appId'] ?? null);
+            $token = $this->read_connection_value($app['authorizationCode'] ?? null);
+            $signing_secret = $app['webhookSigningSecret'] ?? '';
+
+            if ($app_id === '' || $token === '') {
+                return null;
+            }
+
+            // An app may come without a signing secret, but not with a broken one.
+            if ($signing_secret !== '' && $this->read_connection_value($signing_secret) === '') {
+                return null;
+            }
+
+            $environments[$environment] = true;
+            $connection[$environment . '_app_id'] = $app_id;
+            $connection[$environment . '_token'] = $token;
+            $connection[$environment . '_webhook_signing_secret'] = $signing_secret;
         }
 
-        if (empty($sandbox_app_id) || empty($sandbox_token)) {
-            $this->log('Sandbox app details are missing', 'error');
-
-            return new WP_Error(
-                'invalid_sandbox_app_details',
-                'Sandbox app ID or token is missing'
-            );
+        if (count($environments) !== 2) {
+            return null;
         }
 
-        if (empty($live_app_id) || empty($live_token)) {
-            $this->log('Live app details are missing', 'error');
+        return $connection;
+    }
 
-            return new WP_Error(
-                'invalid_live_app_details',
-                'Live app ID or token is missing'
-            );
+    /**
+     * A value of a connect's answer as it will be stored: a string that WordPress's
+     * text sanitiser leaves untouched. Anything else reads as empty, so a key is
+     * never stored in another form than the one PaymentHood gave.
+     *
+     * @param mixed $value
+     */
+    private function read_connection_value($value): string
+    {
+        if (!is_string($value) || $value === '') {
+            return '';
         }
 
-        return array(
-            'sandbox_app_id' => $sandbox_app_id,
-            'sandbox_token' => $sandbox_token,
-            'live_app_id' => $live_app_id,
-            'live_token' => $live_token,
-        );
+        return sanitize_text_field($value) === $value ? $value : '';
+    }
+
+    /**
+     * The exception name in one of PaymentHood's error answers, where there is one.
+     * It is the only part of an answer's body that is logged, and only when it
+     * reads as a name.
+     *
+     * @param mixed $body The decoded answer.
+     */
+    private function get_error_type_name($body): string
+    {
+        $type_name = is_array($body) && isset($body['typeName']) && is_string($body['typeName'])
+            ? $body['typeName']
+            : '';
+
+        return preg_match('/^[A-Za-z0-9_.]{1,200}$/D', $type_name) ? $type_name : '';
     }
 
     public function set_payment_webhook(string $webhook_url, string $webhook_token, string $app_id, string $token)
@@ -117,16 +247,28 @@ class PaymentHood_App_Service
         $body = wp_remote_retrieve_body($response);
 
         if (is_wp_error($response) || $status_code !== 200) {
+            // The answer's body stays out of the log and out of the error. This request
+            // carried the app's key and its webhook token, and what an error answer
+            // repeats of them is not this plugin's to know.
             $this->log('Error in setting webhook URL', 'error', array(
+                'app_id' => $app_id,
                 'status_code' => $status_code,
-                'body' => $body,
+                'error_type' => $this->get_error_type_name(json_decode((string) $body, true)),
+                'error' => is_wp_error($response) ? $response->get_error_message() : '',
             ));
 
             if (is_wp_error($response)) {
                 return $response;
             }
 
-            return new WP_Error('error_setting_webhook_url', (string) $body);
+            return new WP_Error(
+                'error_setting_webhook_url',
+                sprintf(
+                    /* translators: %d: HTTP status code. */
+                    __( 'PaymentHood did not save the webhook address (HTTP %d).', 'paymenthood' ),
+                    (int) $status_code
+                )
+            );
         }
 
         $this->log('Webhook token set in payment service. AppId: ' . $app_id, 'info');
@@ -499,11 +641,10 @@ class PaymentHood_App_Service
         $url = $this->base_url . '/api/apps/' . rawurlencode($app_id) . '/payments/' . rawurlencode($payment_id) . '/mark-as-refund'
             . '?description=' . rawurlencode($description);
 
-        $this->log('Mark-as-refund API request', 'warning', array(
+        $this->log('Mark-as-refund API request', 'info', array(
             'url'         => $url,
             'payment_id'  => $payment_id,
             'app_id'      => $app_id,
-            'token'       => $token,
             'description' => $description,
         ));
 

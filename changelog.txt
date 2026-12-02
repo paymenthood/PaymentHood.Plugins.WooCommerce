@@ -1,5 +1,14 @@
 *** PaymentHood Payment Gateway Changelog ***
 
+2026-12-01 - version 1.1.0
+* Security - A webhook is taken only with PaymentHood's signature (Standard Webhooks), checked with the secret of the app it names.
+* Security - Only a user who may manage WooCommerce can connect the store to PaymentHood. The state of a connect is kept for that user for 15 minutes and used once.
+* Changed - The store connects to a PaymentHood project, as PaymentHood now calls what it called a license, and the settings show which project it is connected to. Connect the store again after updating.
+* Changed - Calls PaymentHood's new addresses: merchant-api.paymenthood.com for payments and console-api.paymenthood.com for connecting. Earlier versions can no longer reach PaymentHood.
+* Changed - PaymentHood's hood mark replaces the mascot, and the checkout logo sits on a white plate, readable on dark themes.
+* Fixed - Every stylesheet, script and logo the plugin serves carries its version, so shops, their caches and their visitors' browsers take the new files with each update.
+* Changed - The readme links the Terms of Use and the Privacy Policy at their new addresses.
+
 2026-05-17 - version 1.0.0
 * Added - Initial release of the PaymentHood Payment Gateway for WooCommerce.
 * Added - Multi-provider hosted checkout page integration.
