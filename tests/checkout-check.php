@@ -312,6 +312,33 @@ World::answer('GET', PAYMENTS . '/' . PAYMENT_ID, 200, payment());
 $gateway->update_order_status(42);
 check('and its payer\'s return puts the payment on the order all the same', World::$orders[42]->get_status() === 'processing');
 
+// A payment refunded whole before the store recorded it did not go through, however its first read comes
+$refundedWhole = payment(array('refundedAmount' => array('value' => '25.50', 'currency' => 'USD'), 'readyForFulfillment' => false));
+
+$gateway = store($settings);
+World::$orders[42] = new WC_Order(42, 'on-hold', 'paymenthood', array('meta' => binding()));
+World::answer('GET', PAYMENTS . '/' . PAYMENT_ID, 200, $refundedWhole);
+$gateway->update_order_status(42);
+check('a payer\'s return to an order whose payment was refunded whole before the order was paid: cancelled, never paid or refunded',
+    World::$orders[42]->get_status() === 'cancelled' && preg_grep('/payment_complete/', World::$orderChanges) === array());
+
+$run = pay($settings, array('status' => 'pending', 'meta' => binding()), array('GET ' . PAYMENTS . '/' . PAYMENT_ID => array(array(200, $refundedWhole))));
+check('a try to pay such an order: cancelled, never paid, and the payer told it cannot be continued', $run['order']->get_status() === 'cancelled'
+    && preg_grep('/payment_complete/', $run['changes']) === array() && told($run, 'cannot be continued'));
+
+// WooCommerce's checkout resumes an order still pending or failed with the same cart, and completes as a free one
+// (payment_complete()) an order that needs no payment. In the checkout's own processing, classic or Store API, the
+// plugin leaves WooCommerce's answer as it is, so its process_payment() reads the payment and acts on it.
+foreach (array('the classic checkout\'s' => 'woocommerce_checkout_order_processed', 'the Store API\'s' => 'woocommerce_store_api_checkout_order_processed') as $what => $processed) {
+    store($settings);
+    World::$orders[42] = new WC_Order(42, 'pending', 'paymenthood', array('meta' => binding()));
+    World::answer('GET', PAYMENTS . '/' . PAYMENT_ID, 200, open_payment(array('status' => 'expired')));
+    $outside = World::$orders[42]->needs_payment();
+    do_action($processed, World::$orders[42]);
+    check("an order whose payment expired takes no payment on its pay page, but needs one in $what processing, never completed as a free order",
+        $outside === false && World::$orders[42]->needs_payment() === true);
+}
+
 foreach (array('authorized' => open_payment(array('status' => 'authorized')),
     'captured and held for review' => payment(array('review' => array('status' => 'held', 'reasons' => array('velocity')), 'readyForFulfillment' => false))) as $what => $received) {
     $run = pay($settings, array('status' => 'pending', 'meta' => binding()), array('GET ' . PAYMENTS . '/' . PAYMENT_ID => array(array(200, $received))));

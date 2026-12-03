@@ -251,9 +251,11 @@ function deliver(array $settings, array $headers, string $body, array $setup = a
     global $logLines, $sentValues;
 
     $gateway = store($settings);
-    World::$orders[42] = new WC_Order(42, $setup['status'] ?? 'on-hold', $setup['method'] ?? 'paymenthood', array(
+    // An order an earlier delivery left, for the same event again; else a new one
+    World::$orders[42] = $setup['order'] ?? new WC_Order(42, $setup['status'] ?? 'on-hold', $setup['method'] ?? 'paymenthood', array(
         'meta'           => $setup['meta'] ?? binding(),
         'transaction_id' => $setup['transaction_id'] ?? '',
+        'date_paid'      => $setup['date_paid'] ?? null,
     ));
 
     // A store whose WooCommerce reads another id as order 42 (an order-number plugin, say)
@@ -288,6 +290,7 @@ function deliver(array $settings, array $headers, string $body, array $setup = a
     World::$failCacheEviction = $setup['failCacheEviction'] ?? false;
     World::$onCall = $setup['onCall'] ?? array();
     World::$onNote = $setup['onNote'] ?? null;
+    World::$onOrderRead = $setup['onOrderRead'] ?? array();
     $server = array('REQUEST_METHOD' => 'POST', 'CONTENT_TYPE' => 'application/json');
 
     foreach ($headers as $name => $value) {
@@ -646,6 +649,10 @@ $open   = array('dispute' => array('status' => 'open', 'reason' => 'fraudulent')
 $answer = after($open, 'processing');
 check('a dispute open: a note and the admin mailed, the order\'s status unchanged', status_changes($answer) === array()
     && count(notes($answer)) === 1 && count($answer['mails']) === 1);
+check('its note and its mail are a paid order\'s: review it at once, and hold back what is not shipped',
+    notes($answer) === array('42 add_order_note Payment disputed (chargeback). Review this order immediately — do not ship if not yet fulfilled.')
+    && strpos($answer['mails'][0]['subject'] ?? '', 'Payment dispute on order #42') !== false
+    && strpos($answer['mails'][0]['message'] ?? '', 'put the order on hold and do not fulfil it until the dispute is resolved') !== false);
 
 $answer = after($open, 'processing', array('meta' => binding() + array('_paymenthood_noted' => array(PAYMENT_ID . ':dispute:open'))));
 check('the same dispute\'s event again: no second note or mail', notes($answer) === array() && $answer['mails'] === array());
@@ -653,16 +660,241 @@ check('the same dispute\'s event again: no second note or mail', notes($answer) 
 $answer = after(array('dispute' => array('status' => 'lost', 'reason' => 'fraudulent'), 'readyForFulfillment' => false), 'processing');
 check('a dispute lost: failed, and the admin is mailed', status_changes($answer) === array('42 update_status failed')
     && count($answer['mails']) === 1);
+check('its mail says the dispute was lost and the order is marked failed, no more: never to put it on hold, nor where the money went',
+    strpos($answer['mails'][0]['subject'] ?? '', 'Payment dispute lost on order #42') !== false
+    && strpos($answer['mails'][0]['message'] ?? '', 'The dispute (chargeback) of the payment of order #42 was lost (25.50 USD captured): the order is marked failed.') !== false
+    && strpos($answer['mails'][0]['message'] ?? '', 'put the order on hold') === false
+    && strpos($answer['mails'][0]['message'] ?? '', 'went back') === false);
 
 $answer = after(array('dispute' => array('status' => 'won', 'reason' => 'fraudulent')));
 check('a dispute won, ready to fulfil: paid', status_changes($answer) === array('42 payment_complete ' . PAYMENT_ID));
 
 $answer = after(array('review' => array('status' => 'held', 'reasons' => array('velocity')), 'readyForFulfillment' => false));
-check('captured but held for review: the order stays on hold, unchanged', status_changes($answer) === array()
+check('captured but held for review: the order stays on hold, its status unchanged', status_changes($answer) === array()
     && $answer['order']->get_status() === 'on-hold');
+
+$answer = after(array('review' => array('status' => 'held', 'reasons' => array('velocity')), 'readyForFulfillment' => false), 'processing');
+check('held for review, on a paid order: no note, no change', $answer['status'] === 200 && notes($answer) === array()
+    && status_changes($answer) === array());
 
 $answer = after(array('lastOperationResult' => 'unknown', 'readyForFulfillment' => false));
 check('captured but not ready for another reason: unchanged', status_changes($answer) === array());
+
+// The first read of a payment that shows several steps at once: an order the store recorded no payment of is paid only by
+// a payment ready to fulfil. Refunded whole or its dispute lost, the payment did not go through: cancelled (its stock comes
+// back), never passing through processing. A part refunded, a dispute open, a review hold or another hold: the order
+// waits for its merchant (on hold, where it was pending). The note names the amounts.
+$refundedWhole = array('refundedAmount' => array('value' => '25.50', 'currency' => 'USD'), 'readyForFulfillment' => false);
+$refundedPart  = array('refundedAmount' => array('value' => '5.00', 'currency' => 'USD'), 'readyForFulfillment' => false);
+$disputeLost   = array('dispute' => array('status' => 'lost', 'reason' => 'fraudulent'), 'readyForFulfillment' => false);
+$reviewHeld    = array('review' => array('status' => 'held', 'reasons' => array('velocity')), 'readyForFulfillment' => false);
+// Captured, nothing refunded, disputed, held for review or of an unknown outcome, and still not ready to fulfil
+$notReady      = array('readyForFulfillment' => false);
+
+/** Whether exactly one of the notes order 42 got holds these words. */
+function noted(array $answer, string $words): bool
+{
+    return count(array_filter(notes($answer), static function (string $note) use ($words): bool {
+        return strpos($note, $words) !== false;
+    })) === 1;
+}
+
+foreach (array('pending' => 'a pending order', 'on-hold' => 'an order on hold') as $status => $which) {
+    $held = $status === 'pending' ? array('42 update_status on-hold') : array();
+
+    $answer = after($refundedWhole, $status);
+    check("the first read, for $which, of a payment captured and refunded whole: cancelled, never paid or refunded, the amounts noted",
+        $answer['status'] === 200 && status_changes($answer) === array('42 update_status cancelled') && $answer['mails'] === array()
+        && noted($answer, 'PaymentHood refunded this payment in full before the order was marked paid (25.50 USD captured, 25.50 USD refunded)'));
+
+    $answer = after($refundedPart, $status);
+    check("the first read, for $which, of a payment with a part refunded: on hold, never paid, the amounts noted",
+        $answer['status'] === 200 && status_changes($answer) === $held && $answer['order']->get_status() === 'on-hold'
+        && noted($answer, 'a part of this payment refunded before the order was marked paid (25.50 USD captured, 5.00 USD refunded)'));
+
+    $answer = after($open, $status);
+    check("the first read, for $which, of a payment disputed: on hold, never paid, its capture and the dispute's reason noted, the admin mailed",
+        $answer['status'] === 200 && status_changes($answer) === $held && $answer['order']->get_status() === 'on-hold'
+        && in_array('42 add_order_note Payment disputed (chargeback, reason: fraudulent) before the order was marked paid (25.50 USD captured):'
+            . ' the order waits for you to check it. Do not ship it while the dispute is open.', notes($answer), true)
+        && count($answer['mails']) === 1 && strpos($answer['mails'][0]['subject'], 'Payment dispute on order #42') !== false);
+
+    $answer = after($disputeLost, $status);
+    check("the first read, for $which, of a payment whose dispute is lost: cancelled, never failed, its capture noted, the admin mailed",
+        $answer['status'] === 200 && status_changes($answer) === array('42 update_status cancelled')
+        && noted($answer, 'Payment dispute (chargeback) lost before the order was marked paid (25.50 USD captured): the order is cancelled, and nothing is to be shipped.')
+        && count($answer['mails']) === 1);
+
+    $answer = after($reviewHeld, $status);
+    check("the first read, for $which, of a payment held for review: on hold, never paid, its capture noted, paid on its release only where nothing else holds it",
+        $answer['status'] === 200 && status_changes($answer) === $held && $answer['order']->get_status() === 'on-hold'
+        && noted($answer, 'PaymentHood holds this payment for review (25.50 USD captured)')
+        && noted($answer, 'the order is marked paid, unless something else still holds the payment back'));
+
+    $answer = after($notReady, $status);
+    check("the first read, for $which, of a payment captured but not ready to fulfil, nothing else told: on hold, never paid, its capture noted",
+        $answer['status'] === 200 && status_changes($answer) === $held && $answer['order']->get_status() === 'on-hold'
+        && noted($answer, 'PaymentHood does not show this payment ready to ship yet (25.50 USD captured)'));
+}
+
+$answer = after($disputeLost, 'on-hold');
+$mail   = $answer['mails'][0] ?? array('subject' => '', 'message' => '');
+check('the mail of a dispute lost before the store recorded a payment: the order cancelled, nothing to ship, never to put it on hold',
+    count($answer['mails']) === 1 && strpos($mail['subject'], 'Order #42 cancelled: payment dispute lost') !== false
+    && strpos($mail['message'], 'Order #42 was cancelled because the dispute (chargeback) of its payment was lost before the store recorded a payment (25.50 USD captured).') !== false
+    && strpos($mail['message'], 'Nothing is to be shipped for this order.') !== false
+    && strpos($mail['message'], 'put the order on hold') === false && strpos($mail['message'], 'went back') === false);
+
+$first = after($reviewHeld, 'pending');
+$again = after($reviewHeld, 'on-hold', array('order' => $first['order']));
+check('the same review hold\'s event again, on the order the first one left: no second note, no change', noted($first, 'holds this payment for review')
+    && $again['status'] === 200 && notes($again) === array() && status_changes($again) === array());
+
+foreach (array('refunded whole' => $refundedWhole, 'whose dispute is lost' => $disputeLost) as $what => $fields) {
+    $first = after($fields, 'on-hold');
+    $again = after($fields, 'on-hold', array('order' => $first['order']));
+    check("a payment $what, sent again to the order its first delivery cancelled: 200, nothing changed, noted or mailed again",
+        $first['order']->get_status() === 'cancelled' && count($first['mails']) === ($fields === $disputeLost ? 1 : 0)
+        && $again['status'] === 200 && status_changes($again) === array() && notes($again) === array() && $again['mails'] === array());
+}
+
+$answer = after(array('dispute' => array('status' => 'open', 'reason' => null), 'readyForFulfillment' => false), 'on-hold');
+check('a dispute with no reason given, on an order not paid: its capture noted alone',
+    noted($answer, 'Payment disputed (chargeback) before the order was marked paid (25.50 USD captured)'));
+
+$answer = after($open + $refundedPart, 'on-hold');
+check('a dispute after a part refunded, on an order not paid: the refund and the dispute\'s reason noted, the admin mailed',
+    noted($answer, 'Payment disputed (chargeback, reason: fraudulent) before the order was marked paid (25.50 USD captured, 5.00 USD refunded)')
+    && count($answer['mails']) === 1);
+
+$answer = after(array('lastOperationResult' => 'unknown', 'readyForFulfillment' => false), 'pending');
+check('captured, its outcome unknown, on an order still pending: on hold, its capture noted, no word of a review',
+    status_changes($answer) === array('42 update_status on-hold') && preg_grep('/review/', notes($answer)) === array()
+    && noted($answer, 'PaymentHood does not show this payment ready to ship yet (25.50 USD captured)'));
+
+foreach (array('a part refunded' => $refundedPart, 'a dispute open' => $open, 'a review hold' => $reviewHeld, 'no readiness' => $notReady) as $what => $fields) {
+    $answer = after($fields, 'awaiting-docs');
+    check("$what, for an order not paid in a status of its own: the status kept, and its note never says it is on hold",
+        $answer['status'] === 200 && status_changes($answer) === array() && $answer['order']->get_status() === 'awaiting-docs'
+        && count(notes($answer)) === 1 && preg_grep('/on hold/', notes($answer)) === array());
+}
+
+// A person marks the order paid in WooCommerce's admin, which takes no lock of the plugin's, as its payment is put on it.
+// The event's reads of the order in turn: the one that finds it, the one under its lock, the one just before its status
+// changes.
+$markedPaid = array('onOrderRead' => array(null, null, static function (): void {
+    World::$orders[42] = new WC_Order(42, 'processing', 'paymenthood', array('meta' => binding(), 'date_paid' => '2026-12-03 10:00:00'));
+}));
+
+foreach (array('refunded whole' => $refundedWhole, 'whose dispute is lost' => $disputeLost,
+    'that failed' => array('status' => 'failed', 'readyForFulfillment' => false)) as $what => $fields) {
+    $answer = after($fields, 'on-hold', $markedPaid);
+    check("a payment $what, its order marked paid by a person just before it was cancelled: left as the person left it, and sent again (500)",
+        $answer['status'] === 500 && status_changes($answer) === array() && $answer['order']->get_status() === 'processing'
+        && notes($answer) === array() && $answer['mails'] === array());
+}
+
+// Marked paid and put back on hold, both before that read: the status reads as it was read, but the store has recorded a
+// payment of the order
+$paidAndHeldAgain = array('onOrderRead' => array(null, null, static function (): void {
+    World::$orders[42] = new WC_Order(42, 'on-hold', 'paymenthood', array('meta' => binding(), 'date_paid' => '2026-12-03 10:00:00'));
+}));
+
+foreach (array('refunded whole' => $refundedWhole, 'whose dispute is lost' => $disputeLost) as $what => $fields) {
+    $answer = after($fields, 'on-hold', $paidAndHeldAgain);
+    check("a payment $what, its order marked paid and put back on hold by a person before it was cancelled: never cancelled or restocked, sent again (500)",
+        $answer['status'] === 500 && status_changes($answer) === array() && $answer['order']->get_status() === 'on-hold'
+        && notes($answer) === array() && $answer['mails'] === array());
+}
+
+// Before its completion: the event's reads of the order are the one that finds it, the one under its lock, and the one
+// just before payment_complete()
+foreach (array(
+    'cancelled'   => new WC_Order(42, 'cancelled', 'paymenthood', array('meta' => binding())),
+    'marked paid' => new WC_Order(42, 'processing', 'paymenthood', array('meta' => binding(), 'date_paid' => '2026-12-03 10:00:00')),
+) as $what => $changed) {
+    $answer = after(array(), 'on-hold', array('onOrderRead' => array(null, null, static function () use ($changed): void {
+        World::$orders[42] = $changed;
+    })));
+    check("a payment ready to fulfil, its order $what by a person just before its completion: never completed, left as they left it, sent again (500)",
+        $answer['status'] === 500 && status_changes($answer) === array() && $answer['order']->get_status() === $changed->get_status()
+        && $answer['mails'] === array());
+}
+
+$answer = after($refundedPart, 'pending', array('failNotes' => true));
+check('a part refunded, on a pending order whose note WooCommerce did not add: on hold first, so WooCommerce\'s hold time never cancels it, and sent again (500)',
+    $answer['status'] === 500 && status_changes($answer) === array('42 update_status on-hold') && $answer['order']->get_status() === 'on-hold');
+
+$answer = after($disputeLost, 'on-hold', array('failWrites' => true));
+check('a dispute lost, on an order not paid that WooCommerce did not cancel: 500, and no mail yet', $answer['status'] === 500
+    && $answer['mails'] === array());
+
+// An order paid, then put on hold by a person: the store recorded its payment, so its payment's steps are taken as before
+$paidThenHeld = array('date_paid' => '2026-12-02 09:31:12');
+
+$answer = after($refundedWhole, 'on-hold', $paidThenHeld);
+check('an order paid, then put on hold by hand: refunded whole, it is refunded', status_changes($answer) === array('42 update_status refunded'));
+
+$answer = after($disputeLost, 'on-hold', $paidThenHeld);
+check('and a dispute lost marks it failed, with the mail of a paid order\'s lost dispute', status_changes($answer) === array('42 update_status failed')
+    && count($answer['mails']) === 1 && strpos($answer['mails'][0]['subject'], 'Payment dispute lost on order #42') !== false);
+
+$answer = after($refundedPart, 'on-hold', $paidThenHeld);
+check('and a part refunded is noted as for a paid order', status_changes($answer) === array()
+    && noted($answer, 'PaymentHood shows 5.00 USD of this payment refunded, a part of it'));
+
+$answer = after($reviewHeld, 'on-hold', $paidThenHeld);
+check('and a review hold of its payment: no note, no change', notes($answer) === array() && status_changes($answer) === array());
+
+$answer = after(array(), 'on-hold', $paidThenHeld + array('transaction_id' => PAYMENT_ID));
+check('and its payment read again, ready: never completed again (no paid mails, no woocommerce_payment_complete), left on hold',
+    $answer['status'] === 200 && status_changes($answer) === array() && notes($answer) === array() && $answer['order']->get_status() === 'on-hold');
+
+$answer = after(array(), 'on-hold', $paidThenHeld);
+check('one paid by hand, then put on hold: the payment\'s id recorded with a note, never completed', status_changes($answer) === array('42 set_transaction_id ' . PAYMENT_ID)
+    && count(notes($answer)) === 1 && $answer['order']->get_status() === 'on-hold');
+
+$answer = after(array('status' => 'expired', 'readyForFulfillment' => false, 'capturedAmount' => null, 'fees' => null), 'on-hold', $paidThenHeld);
+check('and its payment expired: never cancelled', status_changes($answer) === array() && $answer['order']->get_status() === 'on-hold');
+
+foreach (array('short of its total' => array('value' => '20.00', 'currency' => 'USD'), 'in another currency' => array('value' => '25.50', 'currency' => 'EUR')) as $what => $captured) {
+    $answer = after(array('capturedAmount' => $captured), 'pending', $paidThenHeld);
+    check("one a person put back to pending, its capture $what: never put on hold by it, the capture noted",
+        $answer['status'] === 200 && status_changes($answer) === array() && $answer['order']->get_status() === 'pending'
+        && noted($answer, 'which does not cover the order’s total of 25.50 USD'));
+}
+
+// Money PaymentHood keeps for an order cancelled here, each kind in its own words: only a capture ready to fulfil may say
+// to restore the order and fulfil it
+$ended = array(
+    'a part refunded'                => array($refundedPart,
+        'PaymentHood shows a part of this order’s payment refunded (25.50 USD captured, 5.00 USD refunded), and the order is cancelled here.',
+        'PaymentHood shows a part of the payment of order #42 refunded (25.50 USD captured, 5.00 USD refunded), and the order is cancelled in the store.'),
+    'a dispute open'                 => array($open,
+        'The payment of this order (25.50 USD captured) is disputed (chargeback, reason: fraudulent), and the order is cancelled here.',
+        'The payment of order #42 (25.50 USD captured) is disputed (chargeback, reason: fraudulent), and the order is cancelled in the store.'),
+    'a dispute open with no reason'  => array(array('dispute' => array('status' => 'open', 'reason' => null), 'readyForFulfillment' => false),
+        'The payment of this order (25.50 USD captured) is disputed (chargeback), and the order is cancelled here.',
+        'The payment of order #42 (25.50 USD captured) is disputed (chargeback), and the order is cancelled in the store.'),
+    'a review hold'                  => array($reviewHeld,
+        'PaymentHood received this order’s payment (25.50 USD captured), not ready to ship yet, and the order is cancelled here.',
+        'PaymentHood received the payment of order #42 (25.50 USD captured), not ready to ship yet, and the order is cancelled in the store.'),
+);
+
+foreach ($ended as $what => [$fields, $note, $line]) {
+    $answer = after($fields, 'cancelled');
+    $mail   = $answer['mails'][0] ?? array('subject' => '', 'message' => '');
+    check("a payment with $what, for an order cancelled here: told once in its own words, the amounts named, never to fulfil the order",
+        $answer['status'] === 200 && status_changes($answer) === array() && noted($answer, $note) && count($answer['mails']) === 1
+        && strpos($mail['subject'], 'Payment received for ended order #42') !== false && strpos($mail['message'], $line) !== false
+        && stripos($mail['message'], 'fulfil') === false && preg_grep('/restore the order/', notes($answer)) === array());
+}
+
+$first = after($open, 'cancelled');
+$again = after(array(), 'cancelled', array('order' => $first['order']));
+check('the dispute won, the payment ready, for the same cancelled order: told again, now to refund or to restore the order and fulfil it',
+    count($first['mails']) === 1 && count($again['mails']) === 1
+    && strpos($again['mails'][0]['message'], 'Refund the payment in PaymentHood’s console, or restore the order and fulfil it.') !== false);
 
 foreach (array('failed', 'canceled', 'expired') as $status) {
     $answer = after(array('status' => $status, 'readyForFulfillment' => false, 'capturedAmount' => null, 'fees' => null));
@@ -693,8 +925,10 @@ foreach (array('cancelled', 'failed', 'refunded') as $status) {
 $answer = after(array(), 'cancelled');
 check('a capture for an order cancelled here: 200, the order left cancelled, and a note and a mail tell the money received',
     $answer['status'] === 200 && status_changes($answer) === array()
-    && count(preg_grep('/captured 25\.50 USD for this order, which is cancelled here/', notes($answer))) === 1
-    && count($answer['mails']) === 1 && strpos($answer['mails'][0]['subject'], 'Payment received for ended order #42') !== false);
+    && noted($answer, 'PaymentHood received this order’s payment (25.50 USD captured), but the order is cancelled here')
+    && count($answer['mails']) === 1 && strpos($answer['mails'][0]['subject'], 'Payment received for ended order #42') !== false
+    && strpos($answer['mails'][0]['message'], 'PaymentHood received the payment of order #42 (25.50 USD captured), but the order is cancelled in the store.') !== false
+    && strpos($answer['mails'][0]['message'], 'Refund the payment in PaymentHood’s console, or restore the order and fulfil it.') !== false);
 
 $answer = after(array(), 'failed', array('meta' => binding() + array('_paymenthood_noted' => array(PAYMENT_ID . ':captured-after-end'))));
 check('the same capture\'s event again: no second note or mail', $answer['status'] === 200 && notes($answer) === array() && $answer['mails'] === array());

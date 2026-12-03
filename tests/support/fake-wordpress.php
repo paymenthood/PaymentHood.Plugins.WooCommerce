@@ -121,6 +121,15 @@ namespace PaymentHoodChecks {
         /** Runs once as the next order note is added: another request's write meanwhile. */
         public static $onNote = null;
 
+        /** Runs as an order is read (wc_get_order()), a list taken in turn, null for a read that runs nothing: a person's change meanwhile. */
+        public static array $onOrderRead = array();
+
+        /** The callbacks this request's code added to a filter, by its hook, as WooCommerce would run them. */
+        public static array $filterCallbacks = array();
+
+        /** How many times each action ran in this request (do_action(), did_action()). */
+        public static array $actionsDone = array();
+
         /** A new request, the hooks already added kept. */
         public static function reset(): void
         {
@@ -144,6 +153,9 @@ namespace PaymentHoodChecks {
             self::$optionWrites = 0;
             self::$onCall = array();
             self::$onNote = null;
+            self::$onOrderRead = array();
+            self::$filterCallbacks = array();
+            self::$actionsDone = array();
             self::$options = array();
             self::$transients = array();
             self::$transientLifetimes = array();
@@ -283,8 +295,20 @@ namespace {
     function add_filter($hook, $callback, $priority = 10, $accepted_args = 1)
     {
         World::$hooks[] = $hook;
+        World::$filterCallbacks[$hook][] = $callback;
 
         return true;
+    }
+
+    // Records that an action ran; no callback runs (the checks call the plugin's own)
+    function do_action($hook, ...$args)
+    {
+        World::$actionsDone[$hook] = (World::$actionsDone[$hook] ?? 0) + 1;
+    }
+
+    function did_action($hook)
+    {
+        return World::$actionsDone[$hook] ?? 0;
     }
 
     function apply_filters($hook, $value, ...$args)
@@ -549,7 +573,19 @@ namespace {
     {
         World::$ordersRead[] = $id;
 
-        return World::$orders[$id] ?? false;
+        // A person's change, saved just before this read
+        if (!empty(World::$onOrderRead)) {
+            $meanwhile = array_shift(World::$onOrderRead);
+
+            if (is_callable($meanwhile)) {
+                $meanwhile();
+            }
+        }
+
+        // A copy of the order as stored, as WooCommerce reads one: a change made on another copy and not saved is not on it
+        $stored = World::$orders[$id] ?? false;
+
+        return $stored instanceof WC_Order ? clone $stored : $stored;
     }
 
     // WooCommerce's container, as far as the plugin asks it for the order cache
@@ -765,7 +801,12 @@ namespace {
         }
     }
 
-    /** An order of the store. Every change the plugin makes to it is recorded in the world. */
+    /**
+     * An order of the store. Every change the plugin makes to it is recorded in the world. World::$orders holds each order
+     * as the database does; wc_get_order() answers a copy of it, as WooCommerce reads one, and a copy's changes reach the
+     * stored order only as they are saved (save(), save_meta_data(), update_status(), payment_complete()), each change
+     * alone, as WooCommerce writes them.
+     */
     class WC_Order
     {
         private $id;
@@ -775,9 +816,13 @@ namespace {
         private $meta;
         private $transaction_id = '';
 
+        /** The meta keys and the fields (status, transaction_id, date_paid) changed on this copy and not saved yet. */
+        private $changed_meta = array();
+        private $changed_props = array();
+
         /**
          * @param array $data total, currency, customer_id, billing_first_name, billing_last_name, billing_email,
-         *                    billing_phone, order_key; and meta, the order's meta data.
+         *                    billing_phone, order_key, date_paid (none: never paid); and meta, the order's meta data.
          */
         public function __construct(int $id, string $status, string $payment_method = 'paymenthood', array $data = array())
         {
@@ -816,6 +861,19 @@ namespace {
         public function is_paid()
         {
             return in_array($this->status, wc_get_is_paid_statuses(), true);
+        }
+
+        // WooCommerce's: pending or failed, with a total, as the woocommerce_order_needs_payment filters answer
+        public function needs_payment()
+        {
+            $valid_statuses = array('pending', 'failed');
+            $needs_payment = in_array($this->status, $valid_statuses, true) && (float) $this->get_total() > 0;
+
+            foreach (World::$filterCallbacks['woocommerce_order_needs_payment'] ?? array() as $callback) {
+                $needs_payment = $callback($needs_payment, $this, $valid_statuses);
+            }
+
+            return $needs_payment;
         }
 
         public function get_payment_method()
@@ -873,9 +931,16 @@ namespace {
             return $this->transaction_id;
         }
 
+        // WooCommerce's: when the order was paid, kept once it is, whatever its status later; null where it never was
+        public function get_date_paid()
+        {
+            return $this->data['date_paid'] ?? null;
+        }
+
         public function set_transaction_id($transaction_id)
         {
             $this->transaction_id = (string) $transaction_id;
+            $this->changed_props['transaction_id'] = true;
             $this->changed('set_transaction_id ' . $transaction_id);
         }
 
@@ -887,22 +952,26 @@ namespace {
         public function update_meta_data($key, $value)
         {
             $this->meta[$key] = $value;
+            $this->changed_meta[$key] = true;
             $this->changed('update_meta_data ' . $key);
         }
 
         public function delete_meta_data($key)
         {
             unset($this->meta[$key]);
+            $this->changed_meta[$key] = true;
             $this->changed('delete_meta_data ' . $key);
         }
 
         public function save_meta_data()
         {
+            $this->persist(false);
             $this->changed('save_meta_data');
         }
 
         public function save()
         {
+            $this->persist(true);
             $this->changed('save');
 
             return $this->id;
@@ -920,8 +989,11 @@ namespace {
             if (in_array($this->status, array('on-hold', 'pending', 'failed', 'cancelled'), true)) {
                 $this->status = World::$completeTo;
                 $this->transaction_id = (string) $transaction_id;
+                $this->data['date_paid'] = $this->data['date_paid'] ?? time();
+                $this->changed_props += array('status' => true, 'transaction_id' => true, 'date_paid' => true);
             }
 
+            $this->persist(true);
             $this->changed('payment_complete ' . $transaction_id);
 
             return World::$completeAnswer;
@@ -935,10 +1007,52 @@ namespace {
                 return false;
             }
 
+            $old_status = $this->status;
             $this->status = $new_status;
+            $this->changed_props['status'] = true;
+            $this->persist(true);
             $this->changed('update_status ' . $new_status);
+            // WooCommerce notes each change of status, the note it was given first
+            $this->changed('add_order_note ' . ltrim($note . ' Order status changed from ' . $old_status . ' to ' . $new_status . '.'));
 
             return true;
+        }
+
+        // A copy as wc_get_order() answers it: nothing changed on it yet
+        public function __clone()
+        {
+            $this->changed_meta = array();
+            $this->changed_props = array();
+        }
+
+        // Writes this copy's changes not saved yet to the order as stored, each alone; with $props false, its meta alone
+        private function persist(bool $props): void
+        {
+            $stored = World::$orders[$this->id] ?? null;
+
+            if ($stored instanceof self && $stored !== $this) {
+                foreach (array_keys($this->changed_meta) as $key) {
+                    if (array_key_exists($key, $this->meta)) {
+                        $stored->meta[$key] = $this->meta[$key];
+                    } else {
+                        unset($stored->meta[$key]);
+                    }
+                }
+
+                foreach ($props ? array_keys($this->changed_props) : array() as $prop) {
+                    if ($prop === 'date_paid') {
+                        $stored->data['date_paid'] = $this->data['date_paid'];
+                    } else {
+                        $stored->$prop = $this->$prop;
+                    }
+                }
+            }
+
+            $this->changed_meta = array();
+
+            if ($props) {
+                $this->changed_props = array();
+            }
         }
 
         public function add_order_note($note, $is_customer_note = 0, $added_by_user = false)

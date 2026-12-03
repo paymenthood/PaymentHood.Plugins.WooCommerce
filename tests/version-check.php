@@ -154,6 +154,72 @@ foreach ($sources as $path => $source) {
     check("$path writes no version into an address by hand", preg_match('/[?&]v(?:er)?=\d/', $source) !== 1);
 }
 
+section('The translation template');
+
+/** The literal strings PHP source passes first to WordPress's gettext functions, as PHP reads them. */
+function gettext_strings(string $php): array
+{
+    $tokens = array_values(array_filter(token_get_all(strpos($php, '<?php') === 0 ? $php : '<?php ' . $php), static function ($token): bool {
+        return !is_array($token) || !in_array($token[0], array(T_WHITESPACE, T_COMMENT, T_DOC_COMMENT), true);
+    }));
+    $strings = array();
+
+    foreach ($tokens as $i => $token) {
+        $literal = $tokens[$i + 2] ?? null;
+
+        if (is_array($token) && $token[0] === T_STRING && in_array($token[1], array('__', '_e', 'esc_html__', 'esc_html_e', 'esc_attr__', 'esc_attr_e'), true)
+            && ($tokens[$i + 1] ?? null) === '(' && is_array($literal) && $literal[0] === T_CONSTANT_ENCAPSED_STRING) {
+            $strings[] = $literal[1][0] === "'"
+                ? strtr(substr($literal[1], 1, -1), array('\\\\' => '\\', "\\'" => "'"))
+                : stripcslashes(substr($literal[1], 1, -1));
+        }
+    }
+
+    return $strings;
+}
+
+/** The msgids of a .pot, each with its lines joined and its escapes read; the header's empty one left out. */
+function pot_msgids(string $pot): array
+{
+    $msgids = array();
+    $current = null;
+
+    foreach (preg_split('/\r?\n/', $pot) as $line) {
+        if (strpos($line, 'msgid "') === 0) {
+            $current = count($msgids);
+            $msgids[] = stripcslashes(substr($line, 7, -1));
+        } elseif ($current !== null && strlen($line) > 1 && $line[0] === '"') {
+            $msgids[$current] .= stripcslashes(substr($line, 1, -1));
+        } else {
+            $current = null;
+        }
+    }
+
+    return array_values(array_filter($msgids, 'strlen'));
+}
+
+$msgids = pot_msgids($template);
+
+// The notes and mails of a payment's state on its order, and the words they name its amounts with
+foreach (array('put_payment_on_order', 'complete_order', 'wait_for_merchant', 'get_payment_amounts_text', 'get_unpaid_dispute_note',
+    'notify_admin_of_lost_dispute', 'notify_admin_of_cancel_by_lost_dispute', 'flag_capture_of_ended_order') as $name) {
+    $found = preg_match('/function ' . $name . '\(.*?\n\t\t\}/s', $plugin, $match) === 1;
+    $strings = $found ? gettext_strings($match[0]) : array();
+    $missing = array_values(array_diff($strings, $msgids));
+    check("$name()'s strings are in the .pot" . ($missing === array() ? '' : ': not "' . implode('", "', array_slice($missing, 0, 2)) . '"'),
+        $found && $strings !== array() && $missing === array());
+}
+
+$used = array();
+
+foreach ($sources as $source) {
+    $used = array_merge($used, gettext_strings($source));
+}
+
+$stale = array_values(array_diff($msgids, $used));
+check('every string of the .pot is one the plugin has' . ($stale === array() ? '' : ': not "' . implode('", "', array_slice($stale, 0, 2)) . '"'),
+    count($msgids) > 0 && $stale === array());
+
 echo "\n" . ($failures === 0 ? 'All checks passed.' : "$failures check(s) FAILED.") . "\n";
 
 exit($failures === 0 ? 0 : 1);

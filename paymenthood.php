@@ -3,7 +3,7 @@
  * Plugin Name:          PaymentHood
  * Plugin URI:           https://www.paymenthood.com/integrations/woocommerce/
  * Description:          Accept payments via PaymentHood — a flexible, multi-provider payment gateway for WooCommerce.
- * Version:              1.2.0
+ * Version:              1.2.1
  * Author:               OmegaHood LLC
  * Author URI:           https://www.paymenthood.com/about/
  * Developer:            OmegaHood LLC
@@ -27,7 +27,7 @@ defined( 'ABSPATH' ) || exit;
 // The plugin's version, as the header above says. Every stylesheet, script and image the plugin serves carries it
 // (?ver=), so shops and their caches take the new files with the release that brings them. Raise it with the header,
 // readme.txt's Stable tag and both changelogs: tests/version-check.php fails when they differ.
-define('PAYMENTHOOD_VERSION', '1.2.0');
+define('PAYMENTHOOD_VERSION', '1.2.1');
 define('PAYMENTHOOD_PLUGIN_FILE', __FILE__);
 
 // The address of one of the plugin's files with its version, for an image: WordPress adds the version only to the
@@ -699,6 +699,16 @@ function paymenthood_init_gateway_class()
 		protected function is_paid_status(string $status): bool
 		{
 			return in_array($status, wc_get_is_paid_statuses(), true);
+		}
+
+		/**
+		 * Whether the store recorded a payment of the order: a paid status (custom ones too),
+		 * or the date it was paid, which WooCommerce keeps when a person puts a paid order
+		 * on hold.
+		 */
+		protected function has_recorded_payment(WC_Order $order): bool
+		{
+			return $this->is_paid_status($order->get_status()) || $order->get_date_paid() !== null;
 		}
 
 		/**
@@ -1528,7 +1538,7 @@ function paymenthood_init_gateway_class()
 			return ob_get_clean();
 		}
 
-		// the logo drawn for a dark ground, all white
+		// the logo drawn for a dark ground: white, with the green "Hood!"
 		protected function get_white_logo_url()
 		{
 			return paymenthood_asset_url('assets/images/paymenthood-white.webp');
@@ -2440,6 +2450,13 @@ function paymenthood_init_gateway_class()
 		public function prevent_terminal_paymenthood_order_payment($needs_payment, $order, $valid_order_statuses)
 		{
 			if (!$needs_payment || !$this->is_paymenthood_order($order)) {
+				return $needs_payment;
+			}
+
+			// The checkout's own processing (classic or Store API) completes an order that needs
+			// no payment as a free one (payment_complete()): there WooCommerce's answer stands,
+			// and process_payment() reads the order's payment and acts on what it reads
+			if (did_action('woocommerce_checkout_order_processed') > 0 || did_action('woocommerce_store_api_checkout_order_processed') > 0) {
 				return $needs_payment;
 			}
 
@@ -4259,9 +4276,17 @@ function paymenthood_init_gateway_class()
 
 		/**
 		 * The order's change for its own payment's state, under the order's guards: a
-		 * cancelled, failed or refunded order never changes (money received for one that
-		 * ended unpaid is told to the admin), and a paid one (any paid status, custom ones
-		 * too) is never cancelled or put back on hold.
+		 * cancelled, failed or refunded order never changes (money kept for one that ended
+		 * unpaid is told to the admin), and an order the store recorded a payment of (a paid
+		 * status, custom ones too, or the date it was paid) is never cancelled or put back
+		 * on hold.
+		 *
+		 * An order the store recorded no payment of is paid only by a payment ready to
+		 * fulfil, whatever its first read shows. Refunded whole, or its dispute lost: the
+		 * payment did not go through, and the order is cancelled (its stock comes back),
+		 * never passing through processing. A part refunded, a dispute open, a review hold or
+		 * another hold: the order waits for its merchant (on hold, where it was pending). The
+		 * note names the amounts.
 		 */
 		protected function put_payment_on_order(WC_Order $order, array $payment): string
 		{
@@ -4270,9 +4295,12 @@ function paymenthood_init_gateway_class()
 			$state = $this->get_payment_state($payment);
 
 			if (in_array($order_status, ['cancelled', 'failed', 'refunded'], true)) {
-				$is_money_received = $state === 'paid' || ($state === 'held' && ($payment['pendingOperation'] ?? null) !== 'refund');
+				// Money PaymentHood keeps of the payment: its capture, a part of it refunded, or
+				// under a dispute still open
+				$is_money_received = in_array($state, array('paid', 'partly_refunded', 'dispute_open'), true)
+					|| ($state === 'held' && ($payment['pendingOperation'] ?? null) !== 'refund');
 
-				return $order_status !== 'refunded' && $is_money_received ? $this->flag_capture_of_ended_order($order, $payment) : self::UNCHANGED;
+				return $order_status !== 'refunded' && $is_money_received ? $this->flag_capture_of_ended_order($order, $payment, $state) : self::UNCHANGED;
 			}
 
 			// Always sync the fees and the gateway, regardless of status change.
@@ -4285,26 +4313,55 @@ function paymenthood_init_gateway_class()
 				'payment_state' => $state,
 			]);
 
+			// The store's record decides, never the events' order: an order it recorded no
+			// payment of is paid only by a payment ready to fulfil
+			$is_paid = $this->has_recorded_payment($order);
+
 			switch ($state) {
 				case 'paid':
 					return $this->complete_order($order, $payment);
 
 				case 'refunded':
-					// Always reflect a PaymentHood refund of the whole payment, even from 'completed'.
-					return $this->set_order_status($order, 'refunded', __( 'Order status synced from PaymentHood.', 'paymenthood' ));
+					// A paid order reflects a PaymentHood refund of the whole payment, even from 'completed'.
+					if ($is_paid) {
+						return $this->set_order_status($order, 'refunded', __( 'Order status synced from PaymentHood.', 'paymenthood' ));
+					}
+
+					// Refunded whole before the store recorded the payment: one that did not go
+					// through. Cancelled, the order gives back the stock its hold took.
+					return $this->set_order_status($order, 'cancelled', sprintf(
+						/* translators: %s: what PaymentHood captured and refunded, with their currencies. */
+						__( 'PaymentHood refunded this payment in full before the order was marked paid (%s): the payment did not go through, so the order is cancelled.', 'paymenthood' ),
+						$this->get_payment_amounts_text($payment)
+					));
 
 				case 'partly_refunded':
 					// A part refunded at the provider: the order is not refunded, and its admin is told
-					$refunded = $this->format_cents((int) $this->get_money_cents($payment['refundedAmount'])) . ' ' . $payment['refundedAmount']['currency'];
+					$refunded = $this->get_money_text($payment['refundedAmount']);
 
-					return $this->get_note_outcome($this->add_order_note_once($order, $payment_id, 'refund:' . $refunded, sprintf(
-						/* translators: %s: the amount refunded, with its currency. */
-						__( 'PaymentHood shows %s of this payment refunded, a part of it: the order stays as it is.', 'paymenthood' ),
-						$refunded
-					)));
+					if ($is_paid) {
+						return $this->get_note_outcome($this->add_order_note_once($order, $payment_id, 'refund:' . $refunded, sprintf(
+							/* translators: %s: the amount refunded, with its currency. */
+							__( 'PaymentHood shows %s of this payment refunded, a part of it: the order stays as it is.', 'paymenthood' ),
+							$refunded
+						)));
+					}
+
+					return $this->wait_for_merchant($order, $payment_id, 'refund:' . $refunded, sprintf(
+						/* translators: %s: what PaymentHood captured and refunded, with their currencies. */
+						__( 'PaymentHood shows a part of this payment refunded before the order was marked paid (%s): the order waits for you to check it.', 'paymenthood' ),
+						$this->get_payment_amounts_text($payment)
+					));
 
 				case 'dispute_open':
 					// A chargeback filed: the admin is told at once, and the order waits for its outcome
+					// (on hold, where it is not paid yet and still pending)
+					if (!$is_paid) {
+						return $this->wait_for_merchant($order, $payment_id, 'dispute:open', $this->get_unpaid_dispute_note($payment), function (WC_Order $order): void {
+							$this->notify_admin_disputed_order($order);
+						});
+					}
+
 					$noted = $this->add_order_note_once($order, $payment_id, 'dispute:open', __('Payment disputed (chargeback). Review this order immediately — do not ship if not yet fulfilled.', 'paymenthood'));
 
 					if ($noted === self::NOTE_ADDED) {
@@ -4314,24 +4371,41 @@ function paymenthood_init_gateway_class()
 					return $this->get_note_outcome($noted);
 
 				case 'dispute_lost':
-					// The money went back to the payer. Marked failed to flag it for the admin's
-					// review; stock has likely already been fulfilled, so it is not restored.
-					$outcome = $this->set_order_status(
-						$order,
-						'failed',
-						__('Payment disputed (chargeback). Review this order immediately — do not ship if not yet fulfilled.', 'paymenthood')
-					);
+					// A paid order is marked failed to flag it for the admin's review; stock has
+					// likely already been fulfilled, so it is not restored.
+					if ($is_paid) {
+						$outcome = $this->set_order_status(
+							$order,
+							'failed',
+							__('Payment disputed (chargeback). Review this order immediately — do not ship if not yet fulfilled.', 'paymenthood')
+						);
+
+						if ($outcome === self::APPLIED) {
+							$this->notify_admin_of_lost_dispute($order, $payment);
+						}
+
+						return $outcome;
+					}
+
+					// An order not paid yet is cancelled, as its payment did not go through, and its
+					// admin is told that nothing is to be shipped
+					$outcome = $this->set_order_status($order, 'cancelled', sprintf(
+						/* translators: %s: what PaymentHood captured and refunded, with their currencies. */
+						__( 'Payment dispute (chargeback) lost before the order was marked paid (%s): the order is cancelled, and nothing is to be shipped.', 'paymenthood' ),
+						$this->get_payment_amounts_text($payment)
+					));
 
 					if ($outcome === self::APPLIED) {
-						$this->notify_admin_disputed_order($order);
+						$this->notify_admin_of_cancel_by_lost_dispute($order, $payment);
 					}
 
 					return $outcome;
 
 				case 'failed':
 					// Ended unpaid (failed, canceled or expired): cancel so WooCommerce restores
-					// reserved stock automatically. A paid order is never cancelled by it.
-					return $this->is_paid_status($order_status)
+					// reserved stock automatically. An order the store recorded a payment of (put
+					// on hold by a person since, too) is never cancelled by it.
+					return $is_paid
 						? self::UNCHANGED
 						: $this->set_order_status($order, 'cancelled', __( 'Order status synced from PaymentHood.', 'paymenthood' ));
 
@@ -4342,8 +4416,26 @@ function paymenthood_init_gateway_class()
 						: self::UNCHANGED;
 
 				case 'held':
-					// Held for review, a refund on its way, or amounts in two currencies: the order stays as it is.
-					return self::UNCHANGED;
+					// Held for review, a refund on its way, amounts in two currencies, or not ready to
+					// fulfil for another reason (a refund told without its amount, say): a paid order
+					// stays as it is. One not paid yet waits for its merchant, the hold told once.
+					if ($is_paid) {
+						return self::UNCHANGED;
+					}
+
+					if (($payment['review']['status'] ?? '') === 'held') {
+						return $this->wait_for_merchant($order, $payment_id, 'review:held', sprintf(
+							/* translators: %s: what PaymentHood captured, with its currency. */
+							__( 'PaymentHood holds this payment for review (%s): the order waits for you to check it. Once you release the payment (Unhold, in PaymentHood’s console), the order is marked paid, unless something else still holds the payment back.', 'paymenthood' ),
+							$this->get_payment_amounts_text($payment)
+						));
+					}
+
+					return $this->wait_for_merchant($order, $payment_id, 'held', sprintf(
+						/* translators: %s: what PaymentHood captured and refunded, with their currencies. */
+						__( 'PaymentHood does not show this payment ready to ship yet (%s): the order waits for you to check the payment in PaymentHood’s console.', 'paymenthood' ),
+						$this->get_payment_amounts_text($payment)
+					));
 
 				case 'indeterminate':
 					// An amount that does not read as money tells nothing, and is never taken for none
@@ -4367,12 +4459,15 @@ function paymenthood_init_gateway_class()
 
 		/**
 		 * The order paid by its captured payment, its transaction id the payment's id, its
-		 * completion run once and checked as WooCommerce saved it, and the capture kept on
-		 * the order (a refund takes back that, whole). An order paid already (by hand, say)
-		 * takes the transaction id it lacks, with a note, and nothing more. A payment that
-		 * tells no captured amount completes nothing yet (a later read does); one in another
-		 * currency, or short of the order's total, completes nothing: the order waits on
-		 * hold, with a note.
+		 * completion run once, on the order as it is just before (one a person changed since
+		 * it was read is left as it is), and checked as WooCommerce saved it, and the capture
+		 * kept on the order (a refund takes back that, whole). An order the store recorded a
+		 * payment of already (paid by hand, say, or put on hold by a person since it was paid)
+		 * keeps its status: it takes the transaction id it lacks, with a note, and nothing
+		 * more. A payment that tells no captured amount completes nothing yet (a later read
+		 * does); one in another currency, or short of the order's total, completes nothing:
+		 * the order waits for its merchant (on hold, where it was pending and not paid), with
+		 * a note.
 		 */
 		protected function complete_order(WC_Order $order, array $payment): string
 		{
@@ -4393,38 +4488,24 @@ function paymenthood_init_gateway_class()
 			}
 
 			$order_cents = $this->parse_cents($order->get_total());
+			$is_covered = $captured['currency'] === (string) $order->get_currency() && $order_cents !== null && $captured_cents >= $order_cents;
+			$short_note = $is_covered ? '' : sprintf(
+				/* translators: 1: the amount captured, with its currency, 2: the order's total, with its currency. */
+				__( 'PaymentHood captured %1$s, which does not cover the order’s total of %2$s: the payment does not mark the order paid. Check the order.', 'paymenthood' ),
+				$this->format_cents($captured_cents) . ' ' . $captured['currency'],
+				($order_cents !== null ? $this->format_cents($order_cents) : (string) $order->get_total()) . ' ' . $order->get_currency()
+			);
 
-			if ($captured['currency'] !== (string) $order->get_currency() || $order_cents === null || $captured_cents < $order_cents) {
-				$noted = $this->add_order_note_once($order, $payment_id, 'short', sprintf(
-					/* translators: 1: the amount captured, with its currency, 2: the order's total, with its currency. */
-					__( 'PaymentHood captured %1$s, which does not cover the order’s total of %2$s: the order waits on hold for you to check it.', 'paymenthood' ),
-					$this->format_cents($captured_cents) . ' ' . $captured['currency'],
-					($order_cents !== null ? $this->format_cents($order_cents) : (string) $order->get_total()) . ' ' . $order->get_currency()
-				));
-
-				if ($noted === self::NOTE_FAILED) {
-					return self::RETRY;
+			if ($this->has_recorded_payment($order)) {
+				// Paid already, by this payment or by hand, though a person may have put it on
+				// hold since: completion (its mails, woocommerce_payment_complete) does not run
+				// again, and the order keeps its status whatever the payment captured
+				if (!$is_covered) {
+					return $this->get_note_outcome($this->add_order_note_once($order, $payment_id, 'short', $short_note));
 				}
 
-				if ($order_status === 'pending') {
-					return $this->set_order_status($order, 'on-hold', __( 'Order status synced from PaymentHood.', 'paymenthood' ));
-				}
+				$this->keep_capture($order, $captured_cents, $captured['currency']);
 
-				return $this->get_note_outcome($noted);
-			}
-
-			// The capture verified to pay the order: a refund takes back this, whole
-			if (
-				(string) $order->get_meta('_paymenthood_captured_amount') !== $this->format_cents($captured_cents)
-				|| (string) $order->get_meta('_paymenthood_captured_currency') !== $captured['currency']
-			) {
-				$order->update_meta_data('_paymenthood_captured_amount', $this->format_cents($captured_cents));
-				$order->update_meta_data('_paymenthood_captured_currency', $captured['currency']);
-				$order->save_meta_data();
-			}
-
-			if ($this->is_paid_status($order_status)) {
-				// Paid already, by this payment or by hand: completion does not run again
 				if ((string) $order->get_transaction_id() !== '') {
 					return self::UNCHANGED;
 				}
@@ -4444,6 +4525,20 @@ function paymenthood_init_gateway_class()
 
 				return self::APPLIED;
 			}
+
+			if (!$is_covered) {
+				return $this->wait_for_merchant($order, $payment_id, 'short', $short_note);
+			}
+
+			// The order as it is now: one a person changed since it was read (cancelled it, say)
+			// is left as it is, and never completed
+			$order = $this->get_unchanged_order($order);
+
+			if ($order === null) {
+				return self::RETRY;
+			}
+
+			$this->keep_capture($order, $captured_cents, $captured['currency']);
 
 			// The payment's id is the order's transaction id.
 			if (!$order->payment_complete($payment_id)) {
@@ -4475,15 +4570,74 @@ function paymenthood_init_gateway_class()
 		}
 
 		/**
-		 * The order moved to a status, where it is not in it already.
+		 * The capture verified to pay the order, kept on it: a refund takes back this, whole.
 		 */
-		protected function set_order_status(WC_Order $order, string $status, string $note): string
+		protected function keep_capture(WC_Order $order, int $captured_cents, string $currency): void
+		{
+			if (
+				(string) $order->get_meta('_paymenthood_captured_amount') !== $this->format_cents($captured_cents)
+				|| (string) $order->get_meta('_paymenthood_captured_currency') !== $currency
+			) {
+				$order->update_meta_data('_paymenthood_captured_amount', $this->format_cents($captured_cents));
+				$order->update_meta_data('_paymenthood_captured_currency', $currency);
+				$order->save_meta_data();
+			}
+		}
+
+		/**
+		 * The order as it is now, read again just before a write (under its lock, where the
+		 * caller holds it), where nobody changed it since it was read: its status, and whether
+		 * the store recorded a payment of it, the same. Null where a person changed it
+		 * meanwhile (marked it paid, say, or cancelled it), or it could not be read fresh: the
+		 * write is left for the payment's next delivery, which takes the order as it is then.
+		 * WooCommerce's admin takes no lock of the plugin's, so a write of theirs landing after
+		 * this read is not seen.
+		 */
+		protected function get_unchanged_order(WC_Order $order): ?WC_Order
+		{
+			$fresh = $this->read_order_fresh((int) $order->get_id());
+
+			if ($fresh === null) {
+				return null;
+			}
+
+			if (
+				!$fresh instanceof WC_Order
+				|| $fresh->get_status() !== $order->get_status()
+				|| $this->has_recorded_payment($fresh) !== $this->has_recorded_payment($order)
+			) {
+				$this->log('The order changed since it was read: it is left as it is, and its payment is put on it again later', 'warning', array(
+					'order_id' => $order->get_id(),
+					'read_status' => $order->get_status(),
+					'status_now' => $fresh instanceof WC_Order ? $fresh->get_status() : '',
+				));
+
+				return null;
+			}
+
+			return $fresh;
+		}
+
+		/**
+		 * The order moved to a status, where it is not in it already, and only as it was read
+		 * (get_unchanged_order()): an order a person changed since is left as it is. $order is
+		 * then the order as written, for what follows to go on with.
+		 */
+		protected function set_order_status(WC_Order &$order, string $status, string $note): string
 		{
 			$old_status = $order->get_status();
 
 			if ($old_status === $status) {
 				return self::UNCHANGED;
 			}
+
+			$fresh = $this->get_unchanged_order($order);
+
+			if ($fresh === null) {
+				return self::RETRY;
+			}
+
+			$order = $fresh;
 
 			if (!$order->update_status($status, $note)) {
 				$this->log('WooCommerce did not change the order\'s status', 'error', array(
@@ -4501,6 +4655,105 @@ function paymenthood_init_gateway_class()
 			]);
 
 			return self::APPLIED;
+		}
+
+		/**
+		 * An order whose payment needs a person (a capture short of its total, a part
+		 * refunded, a dispute open, a hold): one still pending is put on hold first, so
+		 * WooCommerce's hold time for unpaid orders never cancels it while its note is tried
+		 * again; any other stays in its status. Then the note is told, once, on the order as
+		 * written, and $on_told runs with that order as the note is added.
+		 *
+		 * @param callable(WC_Order): void|null $on_told
+		 */
+		protected function wait_for_merchant(WC_Order $order, string $payment_id, string $what, string $note, ?callable $on_told = null): string
+		{
+			$held = $order->get_status() === 'pending'
+				? $this->set_order_status($order, 'on-hold', __( 'Order status synced from PaymentHood.', 'paymenthood' ))
+				: self::UNCHANGED;
+
+			if ($held === self::RETRY) {
+				return self::RETRY;
+			}
+
+			$noted = $this->add_order_note_once($order, $payment_id, $what, $note);
+
+			if ($noted === self::NOTE_ADDED && $on_told !== null) {
+				$on_told($order);
+			}
+
+			$outcome = $this->get_note_outcome($noted);
+
+			return $outcome === self::UNCHANGED ? $held : $outcome;
+		}
+
+		/**
+		 * What PaymentHood captured of a payment, and refunded of it where it did, as an
+		 * order's note names them: "25.50 USD captured, 5.00 USD refunded".
+		 */
+		protected function get_payment_amounts_text(array $payment): string
+		{
+			$captured = $this->get_money_text($payment['capturedAmount'] ?? null);
+
+			if (($this->get_money_cents($payment['refundedAmount'] ?? null) ?? 0) === 0) {
+				return sprintf(
+					/* translators: %s: the amount captured, with its currency. */
+					__( '%s captured', 'paymenthood' ),
+					$captured
+				);
+			}
+
+			return sprintf(
+				/* translators: 1: the amount captured, 2: the amount refunded, each with its currency. */
+				__( '%1$s captured, %2$s refunded', 'paymenthood' ),
+				$captured,
+				$this->get_money_text($payment['refundedAmount'])
+			);
+		}
+
+		/**
+		 * A money object as a note names it: its value with two decimals and its currency,
+		 * or "?" where it does not read as money.
+		 *
+		 * @param mixed $money
+		 */
+		protected function get_money_text($money): string
+		{
+			return $this->is_money($money) ? $this->format_cents((int) $this->get_money_cents($money)) . ' ' . $money['currency'] : '?';
+		}
+
+		/**
+		 * A payment's dispute's reason as a note names it, where its provider gave one; ''
+		 * where it gave none.
+		 */
+		protected function get_dispute_reason(array $payment): string
+		{
+			return is_string($payment['dispute']['reason'] ?? null) ? sanitize_text_field($payment['dispute']['reason']) : '';
+		}
+
+		/**
+		 * The note of a dispute opened before the order was paid: the amounts, and the
+		 * dispute's reason where its provider gave one.
+		 */
+		protected function get_unpaid_dispute_note(array $payment): string
+		{
+			$amounts = $this->get_payment_amounts_text($payment);
+			$reason = $this->get_dispute_reason($payment);
+
+			if ($reason === '') {
+				return sprintf(
+					/* translators: %s: what PaymentHood captured and refunded, with their currencies. */
+					__( 'Payment disputed (chargeback) before the order was marked paid (%s): the order waits for you to check it. Do not ship it while the dispute is open.', 'paymenthood' ),
+					$amounts
+				);
+			}
+
+			return sprintf(
+				/* translators: 1: what PaymentHood captured and refunded, with their currencies, 2: the dispute's reason, as the payment's provider gives it. */
+				__( 'Payment disputed (chargeback, reason: %2$s) before the order was marked paid (%1$s): the order waits for you to check it. Do not ship it while the dispute is open.', 'paymenthood' ),
+				$amounts,
+				$reason
+			);
 		}
 
 		/**
@@ -4562,23 +4815,169 @@ function paymenthood_init_gateway_class()
 		}
 
 		/**
-		 * Money PaymentHood received for an order that ended unpaid here (cancelled, as an
-		 * unpaid order's hold time runs out, or failed): the order stays as it is, and its
-		 * note and a mail tell the admin, once, to refund the payment or restore the order.
+		 * Mails the admin of a paid order marked failed as its payment's dispute was lost.
+		 * PaymentHood tells no disputed amount: the mail names what was captured.
 		 */
-		protected function flag_capture_of_ended_order(WC_Order $order, array $payment): string
+		protected function notify_admin_of_lost_dispute(WC_Order $order, array $payment): void
 		{
 			$order_id = $order->get_id();
-			$captured_cents = $this->get_money_cents($payment['capturedAmount'] ?? null);
-			$captured = $captured_cents !== null && is_string($payment['capturedAmount']['currency'] ?? null)
-				? $this->format_cents($captured_cents) . ' ' . $payment['capturedAmount']['currency']
-				: '?';
-			$noted = $this->add_order_note_once($order, $payment['paymentId'], 'captured-after-end', sprintf(
-				/* translators: 1: the amount captured, with its currency, 2: the order's status. */
-				__( 'PaymentHood captured %1$s for this order, which is %2$s here: the money was received. Refund the payment in PaymentHood’s console, or restore the order.', 'paymenthood' ),
-				$captured,
-				$order->get_status()
-			));
+
+			$this->notify_admin(
+				$order,
+				sprintf(
+					/* translators: 1: site name, 2: order number. */
+					__( '[%1$s] Payment dispute lost on order #%2$d', 'paymenthood' ),
+					get_bloginfo('name'),
+					$order_id
+				),
+				array(
+					sprintf(
+						/* translators: 1: order number, 2: what PaymentHood captured and refunded, with their currencies. */
+						__( 'The dispute (chargeback) of the payment of order #%1$d was lost (%2$s): the order is marked failed.', 'paymenthood' ),
+						$order_id,
+						$this->get_payment_amounts_text($payment)
+					),
+				),
+				'dispute'
+			);
+		}
+
+		/**
+		 * Mails the admin of an order the store recorded no payment of, cancelled as its
+		 * payment's dispute was lost: what was captured, and that nothing is to be shipped.
+		 */
+		protected function notify_admin_of_cancel_by_lost_dispute(WC_Order $order, array $payment): void
+		{
+			$order_id = $order->get_id();
+
+			$this->notify_admin(
+				$order,
+				sprintf(
+					/* translators: 1: site name, 2: order number. */
+					__( '[%1$s] Order #%2$d cancelled: payment dispute lost', 'paymenthood' ),
+					get_bloginfo('name'),
+					$order_id
+				),
+				array(
+					sprintf(
+						/* translators: 1: order number, 2: what PaymentHood captured and refunded, with their currencies. */
+						__( 'Order #%1$d was cancelled because the dispute (chargeback) of its payment was lost before the store recorded a payment (%2$s).', 'paymenthood' ),
+						$order_id,
+						$this->get_payment_amounts_text($payment)
+					),
+					__( 'Nothing is to be shipped for this order.', 'paymenthood' ),
+				),
+				'dispute'
+			);
+		}
+
+		/**
+		 * Money PaymentHood keeps of a payment whose order ended unpaid here (cancelled, as
+		 * an unpaid order's hold time runs out, or failed). The order stays as it is, and a
+		 * note and a mail naming the amounts tell the admin once of each kind: a capture
+		 * ready to fulfil, to refund the payment or restore the order and fulfil it; a part
+		 * refunded, a dispute open (its reason, where given) or a payment held from shipping,
+		 * to check the payment in PaymentHood's console, never to fulfil the order.
+		 */
+		protected function flag_capture_of_ended_order(WC_Order $order, array $payment, string $state): string
+		{
+			$order_id = (int) $order->get_id();
+			$status = $order->get_status();
+			$amounts = $this->get_payment_amounts_text($payment);
+			$reason = $this->get_dispute_reason($payment);
+
+			switch ($state) {
+				case 'paid':
+					$what = 'captured-after-end';
+					$note = sprintf(
+						/* translators: 1: what PaymentHood captured and refunded, with their currencies, 2: the order's status. */
+						__( 'PaymentHood received this order’s payment (%1$s), but the order is %2$s here. Refund the payment in PaymentHood’s console, or restore the order.', 'paymenthood' ),
+						$amounts,
+						$status
+					);
+					$told = sprintf(
+						/* translators: 1: what PaymentHood captured and refunded, with their currencies, 2: order number, 3: the order's status. */
+						__( 'PaymentHood received the payment of order #%2$d (%1$s), but the order is %3$s in the store.', 'paymenthood' ),
+						$amounts,
+						$order_id,
+						$status
+					);
+					$advice = __( 'Refund the payment in PaymentHood’s console, or restore the order and fulfil it.', 'paymenthood' );
+					break;
+
+				case 'partly_refunded':
+					$what = 'captured-after-end:refund';
+					$note = sprintf(
+						/* translators: 1: what PaymentHood captured and refunded, with their currencies, 2: the order's status. */
+						__( 'PaymentHood shows a part of this order’s payment refunded (%1$s), and the order is %2$s here. Check the payment in PaymentHood’s console.', 'paymenthood' ),
+						$amounts,
+						$status
+					);
+					$told = sprintf(
+						/* translators: 1: what PaymentHood captured and refunded, with their currencies, 2: order number, 3: the order's status. */
+						__( 'PaymentHood shows a part of the payment of order #%2$d refunded (%1$s), and the order is %3$s in the store.', 'paymenthood' ),
+						$amounts,
+						$order_id,
+						$status
+					);
+					$advice = __( 'Check the payment in PaymentHood’s console.', 'paymenthood' );
+					break;
+
+				case 'dispute_open':
+					$what = 'captured-after-end:dispute';
+					$note = $reason === ''
+						? sprintf(
+							/* translators: 1: what PaymentHood captured and refunded, with their currencies, 2: the order's status. */
+							__( 'The payment of this order (%1$s) is disputed (chargeback), and the order is %2$s here. Check the dispute in PaymentHood’s console.', 'paymenthood' ),
+							$amounts,
+							$status
+						)
+						: sprintf(
+							/* translators: 1: what PaymentHood captured and refunded, with their currencies, 2: the order's status, 3: the dispute's reason, as the payment's provider gives it. */
+							__( 'The payment of this order (%1$s) is disputed (chargeback, reason: %3$s), and the order is %2$s here. Check the dispute in PaymentHood’s console.', 'paymenthood' ),
+							$amounts,
+							$status,
+							$reason
+						);
+					$told = $reason === ''
+						? sprintf(
+							/* translators: 1: what PaymentHood captured and refunded, with their currencies, 2: order number, 3: the order's status. */
+							__( 'The payment of order #%2$d (%1$s) is disputed (chargeback), and the order is %3$s in the store.', 'paymenthood' ),
+							$amounts,
+							$order_id,
+							$status
+						)
+						: sprintf(
+							/* translators: 1: what PaymentHood captured and refunded, with their currencies, 2: order number, 3: the order's status, 4: the dispute's reason, as the payment's provider gives it. */
+							__( 'The payment of order #%2$d (%1$s) is disputed (chargeback, reason: %4$s), and the order is %3$s in the store.', 'paymenthood' ),
+							$amounts,
+							$order_id,
+							$status,
+							$reason
+						);
+					$advice = __( 'Check the dispute in PaymentHood’s console.', 'paymenthood' );
+					break;
+
+				default:
+					// Captured, but held from shipping: held for review, or of an unknown outcome, say
+					$what = 'captured-after-end:held';
+					$note = sprintf(
+						/* translators: 1: what PaymentHood captured and refunded, with their currencies, 2: the order's status. */
+						__( 'PaymentHood received this order’s payment (%1$s), not ready to ship yet, and the order is %2$s here. Check the payment in PaymentHood’s console.', 'paymenthood' ),
+						$amounts,
+						$status
+					);
+					$told = sprintf(
+						/* translators: 1: what PaymentHood captured and refunded, with their currencies, 2: order number, 3: the order's status. */
+						__( 'PaymentHood received the payment of order #%2$d (%1$s), not ready to ship yet, and the order is %3$s in the store.', 'paymenthood' ),
+						$amounts,
+						$order_id,
+						$status
+					);
+					$advice = __( 'Check the payment in PaymentHood’s console.', 'paymenthood' );
+			}
+
+			$noted = $this->add_order_note_once($order, $payment['paymentId'], $what, $note);
 
 			if ($noted === self::NOTE_ADDED) {
 				$this->notify_admin(
@@ -4589,16 +4988,7 @@ function paymenthood_init_gateway_class()
 						get_bloginfo('name'),
 						$order_id
 					),
-					array(
-						sprintf(
-							/* translators: 1: the amount captured, with its currency, 2: order number, 3: the order's status. */
-							__( 'PaymentHood captured %1$s for order #%2$d, which is %3$s in the store.', 'paymenthood' ),
-							$captured,
-							$order_id,
-							$order->get_status()
-						),
-						__( 'Refund the payment in PaymentHood’s console, or restore the order and fulfil it.', 'paymenthood' ),
-					),
+					array($told, $advice),
 					'captured-after-end'
 				);
 			}
@@ -4876,7 +5266,7 @@ function paymenthood_init_gateway_class()
 
 					return new WP_Error(
 						'paymenthood_refund_awaiting_approval',
-						__( 'Nothing is refunded yet: the refund is above the shop’s daily refund limits, so it waits for a person’s approval on the Shops page of PaymentHood’s console. Once it is approved, the order shows the refund.', 'paymenthood' )
+						__( 'Nothing is refunded yet: the refund is above the shop’s daily refund limits, so it waits for a person’s approval on the Shops page of PaymentHood’s console. Once it is approved and its provider completes the refund, the order is marked refunded, or cancelled if it was never marked paid.', 'paymenthood' )
 					);
 
 				case 'rejected':

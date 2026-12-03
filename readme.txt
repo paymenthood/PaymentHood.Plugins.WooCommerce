@@ -4,7 +4,7 @@ Tags: payment, woocommerce, payment gateway, checkout, paymenthood
 Requires at least: 6.0
 Tested up to: 7.0
 Requires PHP: 8.0
-Stable tag: 1.2.0
+Stable tag: 1.2.1
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -46,11 +46,11 @@ No. PaymentHood refunds a payment's whole captured amount only. Attempting a par
 
 = What does a refund need? =
 
-The store's shop must have "Refund payments" turned on, on the Shops page of the PaymentHood console; without it, the refund is refused with a message saying so. PaymentHood refunds a payment once and whole: refunding the order again while its refund is on its way, or after it is done, is refused, never sent to the provider twice, and a refund that failed or that a person rejected can be tried again. A refund above the daily limits set for the shop waits for a person to approve it on the Shops page: until then nothing is refunded and WooCommerce records no refund, and once it is approved the order shows the refund.
+The store's shop must have "Refund payments" turned on, on the Shops page of the PaymentHood console; without it, the refund is refused with a message saying so. PaymentHood refunds a payment once and whole: refunding the order again while its refund is on its way, or after it is done, is refused, never sent to the provider twice, and a refund that failed or that a person rejected can be tried again. A refund above the daily limits set for the shop waits for a person to approve it on the Shops page: until then nothing is refunded and WooCommerce records no refund, and once it is approved and the provider completes the refund, the order is marked refunded (or cancelled, if it was never marked paid).
 
 = What happens when a provider does not support automatic refunds? =
 
-The refund is refused with a message, and WooCommerce records no refund. Refund the customer at the provider, then use "Mark as refund" on the payment in the PaymentHood console: the order is marked refunded by itself.
+The refund is refused with a message, and WooCommerce records no refund. Refund the customer at the provider, then use "Mark as refund" on the payment in the PaymentHood console: the order is marked refunded by itself (or cancelled, if it was never marked paid).
 
 = How do I connect the store to PaymentHood? =
 
@@ -100,6 +100,13 @@ By using this plugin you agree to PaymentHood's Terms of Service and Privacy Pol
 
 == Changelog ==
 
+= 1.2.1 =
+* An order whose payment had ended unpaid, been refunded or been disputed could be completed without payment when the customer tried the checkout again. The checkout now reads the payment and acts on it: an ended payment cancels a pending order, and a failed one stays failed.
+* A payment refunded in full, or whose dispute was lost, before its order was marked paid did not go through: the order is now cancelled, which puts its stock back (it used to be marked refunded or failed). It never passes through Processing, so no paid-order emails go out, and its note says what was captured and refunded. For a lost dispute, the email to you says the order was cancelled and nothing is to be shipped.
+* A payment with a part refunded, an open dispute, a review hold or another hold before its order was marked paid now puts a pending order on hold for you, and the order's note says what was captured and refunded, and the dispute's reason where the provider gives one. The order is marked paid only once its payment is ready to ship, such as a review released or a dispute won.
+* A paid order that a person put on hold is no longer completed again, with its emails, on a later update of its payment, nor cancelled when its payment expires, nor put back on hold when its payment captured less than its total. An order a person changes while an update of its payment is applied (marks it paid, say, or cancels it) is left as they left it, never cancelled or completed by that update: the update is applied again later.
+* Money PaymentHood keeps for an order cancelled in the store is now told to you in a note naming the amounts and an email, each in its own words. Only a payment ready to ship suggests restoring the order and fulfilling it; a part refund or an open dispute, with its reason, is named, for you to check in the PaymentHood console. The email of a lost dispute on a paid order says the dispute was lost and the order is marked failed.
+
 = 1.2.0 =
 * The connect names the store's currency, so a new project's sandbox app gets a Test gateway in it and takes a sandbox payment at once. The settings cards call an app ready once a gateway takes the store's currency, say "No gateway takes USD" where none does, and say when an app is not connected.
 * Calls PaymentHood's merchant API version 2. Connect the store again after updating: until then the settings show "Reconnect to PaymentHood" and PaymentHood stays hidden at checkout.
@@ -137,6 +144,9 @@ By using this plugin you agree to PaymentHood's Terms of Service and Privacy Pol
 For the full version history, see changelog.txt.
 
 == Upgrade Notice ==
+
+= 1.2.1 =
+Fixes an order that could be completed without payment when its customer retried the checkout. An order whose payment was refunded, disputed or held before it was marked paid is now cancelled, or kept on hold until its payment is ready to ship.
 
 = 1.2.0 =
 PaymentHood's merchant API version 2: connect the store again after updating (Reconnect to PaymentHood in the settings). Until then PaymentHood stays hidden at checkout.
