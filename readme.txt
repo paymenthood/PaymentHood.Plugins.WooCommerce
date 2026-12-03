@@ -4,7 +4,7 @@ Tags: payment, woocommerce, payment gateway, checkout, paymenthood
 Requires at least: 6.0
 Tested up to: 7.0
 Requires PHP: 8.0
-Stable tag: 1.1.0
+Stable tag: 1.2.0
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -17,7 +17,7 @@ PaymentHood is a multi-provider payment gateway for WooCommerce that lets mercha
 = Features =
 
 * Multi-provider checkout — offer customers multiple payment methods in a single hosted page.
-* Automatic and manual refund support — full refunds processed through the provider or flagged for manual handling.
+* Full refunds from the order page, sent once through PaymentHood to the payment's provider.
 * HPOS (High-Performance Order Storage) compatible.
 * WooCommerce Blocks / Cart & Checkout blocks compatible.
 * Webhook-based real-time order status synchronisation.
@@ -29,7 +29,7 @@ PaymentHood is a multi-provider payment gateway for WooCommerce that lets mercha
 1. Upload the plugin files to the `/wp-content/plugins/paymenthood` directory, or install the plugin through the WordPress Plugins screen.
 2. Activate the plugin through the Plugins screen in WordPress.
 3. Go to **WooCommerce > Settings > Payments > PaymentHood** and press **Connect to PaymentHood**.
-4. Your browser goes to the PaymentHood console. Sign in, choose the project this store should use (or create your first one) and confirm. You come back to the store's settings, which now show the project the store is connected to. The plugin has saved the project's keys and registered the store's webhook address for you.
+4. Your browser goes to the PaymentHood console. Sign in, choose the project this store should use (or create your first one) and confirm. You come back to the store's settings, which now show the project the store is connected to. The plugin has saved the keys of the project's two shops and registered the store's webhook address with both for you.
 5. Keep sandbox mode on while you test. When you are ready, switch to live and enable PaymentHood at checkout.
 
 The store must be served over HTTPS to connect. A store on localhost is the one exception, for testing.
@@ -42,11 +42,15 @@ https://www.paymenthood.com/integrations/woocommerce/
 
 = Does PaymentHood support partial refunds? =
 
-No. PaymentHood currently supports full-order refunds only. Attempting a partial refund will return an error with the full order amount required.
+No. PaymentHood refunds a payment's whole captured amount only. Attempting a partial refund, or an amount of more decimals than whole cents, returns an error naming the amount to enter, and no refund is sent to PaymentHood.
+
+= What does a refund need? =
+
+The store's shop must have "Refund payments" turned on, on the Shops page of the PaymentHood console; without it, the refund is refused with a message saying so. PaymentHood refunds a payment once and whole: refunding the order again while its refund is on its way, or after it is done, is refused, never sent to the provider twice, and a refund that failed or that a person rejected can be tried again. A refund above the daily limits set for the shop waits for a person to approve it on the Shops page: until then nothing is refunded and WooCommerce records no refund, and once it is approved the order shows the refund.
 
 = What happens when a provider does not support automatic refunds? =
 
-The order is marked as refunded inside PaymentHood, and a prominent warning is displayed in the WooCommerce admin. You must manually transfer the refund amount to the customer.
+The refund is refused with a message, and WooCommerce records no refund. Refund the customer at the provider, then use "Mark as refund" on the payment in the PaymentHood console: the order is marked refunded by itself.
 
 = How do I connect the store to PaymentHood? =
 
@@ -58,7 +62,11 @@ Press **Connect to another project** in the PaymentHood settings and choose the 
 
 = How does the store know that a webhook comes from PaymentHood? =
 
-A webhook must carry the store's webhook token and PaymentHood's signature, made with the signing secret of the active app, with a time at most 5 minutes from the store's clock. Any other is refused (HTTP 401) and changes no order. If you rotate an app's signing secret in the PaymentHood console, press **Connect to another project** and choose the same project, so the store fetches the new one. A store connected by an earlier version checks the token alone until you do the same.
+PaymentHood posts an event to the store each time a payment changes. The store takes it only when it carries the webhook token of the app it names (live or sandbox) and PaymentHood's signature, made with the signing secret of that app's shop, with a time at most 5 minutes from the store's clock. Any other is refused (HTTP 401) and changes no order. The order's state is then read back from PaymentHood, not taken from the event, and events of both apps are taken whichever one is active. If you rotate a shop's signing secret in the PaymentHood console, press **Connect to another project** and choose the same project, so the store fetches the new one.
+
+= I updated the plugin and PaymentHood disappeared from the checkout. Why? =
+
+Version 1.2.0 calls PaymentHood's merchant API version 2, which does not take the keys an earlier version saved. The settings show **Reconnect to PaymentHood**: press it and choose the same project on the console. PaymentHood shows at checkout again once the store is connected. If the connect said PaymentHood could not save the store's webhook address for an app, that app takes no new checkout until you connect to the same project again.
 
 = Is sandbox/test mode available? =
 
@@ -72,12 +80,12 @@ Yes. The plugin declares full compatibility with WooCommerce High-Performance Or
 
 This plugin connects to the PaymentHood payment platform (https://www.paymenthood.com) to process payments, retrieve payment provider profiles, and handle refunds. The following data is transmitted to PaymentHood's servers:
 
-* The store's address, the project you chose and one-time connection codes — sent when you connect the store to a PaymentHood project, to obtain the project's API credentials and to register the store's webhook address.
-* Order amount, currency, and order ID — sent when a payment session is created.
-* Refund amount and order ID — sent when a refund is requested.
+* The store's address, the project you chose and one-time connection codes — sent when you connect the store to a PaymentHood project, to obtain the API keys of the project's shops and to register the store's webhook address with them.
+* Order ID, amount and currency, a description naming the order and the store, the return address of the order-received page, and the customer's account ID ("guest-" and the order ID for a guest), first and last name, email address and telephone number (when the billing phone is written in international form) — sent when a payment is created, for PaymentHood's checkout page and the payment provider.
+* Order ID and the refund's reason — sent when a refund is requested.
 * Provider icon images — fetched from PaymentHood's CDN and proxied through your server for display in the checkout and admin settings.
 
-No customer personal data (names, addresses, card numbers) is transmitted by this plugin. Customers are redirected to PaymentHood's hosted checkout page, where card details are collected by the payment provider you selected, inside that provider's own certified environment. PaymentHood receives the provider-issued token and payment metadata only, never raw card credentials.
+No address and no card number is transmitted by this plugin. Customers are redirected to PaymentHood's hosted checkout page, where card details are collected by the payment provider you selected, inside that provider's own certified environment. PaymentHood receives the provider-issued token and payment metadata only, never raw card credentials.
 
 By using this plugin you agree to PaymentHood's Terms of Service and Privacy Policy:
 
@@ -91,6 +99,21 @@ By using this plugin you agree to PaymentHood's Terms of Service and Privacy Pol
 3. Admin order detail with PaymentHood payment ID and refund notices.
 
 == Changelog ==
+
+= 1.2.0 =
+* The connect names the store's currency, so a new project's sandbox app gets a Test gateway in it and takes a sandbox payment at once. The settings cards call an app ready once a gateway takes the store's currency, say "No gateway takes USD" where none does, and say when an app is not connected.
+* Calls PaymentHood's merchant API version 2. Connect the store again after updating: until then the settings show "Reconnect to PaymentHood" and PaymentHood stays hidden at checkout.
+* The connect saves a key of each of the project's two shops and registers the store's webhook address, the site's own, as each shop's event subscription; an app whose subscription failed takes no new checkout until a connect again (its events, returns and refunds go on), and a disconnect ends both first.
+* PaymentHood is offered at checkout only where one of its gateways takes the customer's currency (on an order's pay page, a gateway of the app the order's payment is in), and the checkout shows those gateways' icons alone. The Sandbox badge follows the app of the order's payment, and the store's mode for a new order, in the classic and Blocks checkouts alike.
+* An order has one payment, for good: every try to pay it goes on with that payment, while the order still awaits it at the payment's amount, and the customer goes to PaymentHood's checkout through a link made for it. A total of more decimals than whole cents is refused, never rounded. A payment received and awaiting confirmation says so, and a page that could not be opened asks to try again. The customer comes back to the store's public address where one is set, as its events do.
+* The order follows its payment once and in turn, both read again under the order's lock: paid only where the captured amount covers its total, an open or lost dispute told to the admin, a part refunded at the provider noted, each note and mail once per payment, an amount that does not read as money never taken for none, and an order of a paid status, custom ones included, never cancelled. A capture for an order cancelled here is told to the admin.
+* Webhooks are PaymentHood's events, each taken with the webhook token and the signature of the app it names, whichever environment is active, and acted on only for the payment, app and shop its order is bound to. A payment status this version does not know is logged and answered OK.
+* A refund is of the whole capture the order was paid by, kept on the order, made once per payment, each try with its own reference: a partial amount is refused before anything is asked, a try while another is on its way or done is refused, and one that failed or a person rejected can be tried again. A try whose answer was not heard, or is not a refund of the capture, leaves its reference and reason to the next, which sends the same refund again. One above the shop's daily limits waits for a person's approval in the PaymentHood console and is not recorded until then; one PaymentHood refuses says why, and a whole refund made already is recorded. Providers without refunds are no longer marked refunded automatically: refund at the provider, then use Mark as refund in the console.
+* A customer is told to choose another payment method when no gateway takes the order's currency, or the store's project is inactive.
+* The order page shows the payment's gateway, and the order's transaction ID is the payment's PaymentHood ID.
+* A payment no longer carries the customer's address and the order's lines. The Cart and Checkout blocks no longer offer PaymentHood for a subscription, as the classic checkout never did.
+* The console buttons of the settings and the order page open the console's pages, the order's payment among them.
+* Every call to PaymentHood stops after 30 seconds and follows no redirect, and the log holds no key, token or answer.
 
 = 1.1.0 =
 * A webhook is taken only with PaymentHood's signature (Standard Webhooks), checked with the secret of the app it names.
@@ -114,6 +137,9 @@ By using this plugin you agree to PaymentHood's Terms of Service and Privacy Pol
 For the full version history, see changelog.txt.
 
 == Upgrade Notice ==
+
+= 1.2.0 =
+PaymentHood's merchant API version 2: connect the store again after updating (Reconnect to PaymentHood in the settings). Until then PaymentHood stays hidden at checkout.
 
 = 1.1.0 =
 Security fixes, and PaymentHood's new addresses: earlier versions can no longer reach PaymentHood. Connect the store again after updating.

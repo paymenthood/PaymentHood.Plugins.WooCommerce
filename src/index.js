@@ -113,8 +113,9 @@
       name: "paymenthood",
       label: label,
       ariaLabel: isSandbox ? baseTitle + " " + __("Sandbox", "paymenthood") : baseTitle,
+      // as the gateway itself supports: no renewals of WooCommerce Subscriptions
       supports: {
-        features: ["products", "subscriptions", "default", "virtual"],
+        features: ["products", "default", "virtual"],
       },
       canMakePayment: () => Promise.resolve(true),
       content,

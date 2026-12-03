@@ -250,6 +250,15 @@ body {
     line-height: 1.5;
 }
 
+/* Why a store connected by an earlier version must connect again, under the banner */
+.paymenthood-settings-card__notice {
+    margin: 0;
+    padding: 14px 18px 0;
+    color: #5f6b63;
+    font-size: 13px;
+    line-height: 1.5;
+}
+
 .paymenthood-settings-card__header {
     display: flex;
     justify-content: space-between;

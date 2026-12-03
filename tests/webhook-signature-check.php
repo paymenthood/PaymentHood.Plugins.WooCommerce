@@ -1,60 +1,17 @@
 <?php
-// Plain-PHP checks for the signature of the webhooks PaymentHood sends (Standard Webhooks), and for the addresses by
-// which a request reaches the plugin. No WordPress needed:
+// Plain-PHP checks for the signature of the events PaymentHood sends (Standard Webhooks), for the handler that takes
+// them, and for the addresses by which a request reaches the plugin. No WordPress needed:
 //   php tests/webhook-signature-check.php
 // Exits 1 when an expectation fails.
 //
-// The verifier, PaymentHood_Webhook_Signature, is checked as it is. The webhook handler is checked through PHP's
-// built-in web server (tests/support/webhook-request.php), with WordPress and WooCommerce replaced by the stand-ins in
-// tests/support/fake-wordpress.php: so these check the plugin's own decisions, and not what WordPress and WooCommerce
-// do around them.
+// The verifier, PaymentHood_Webhook_Signature, is checked as it is. The handler is checked in this process, as
+// WordPress hands it a request ($_SERVER slashed, the raw body), with WordPress and WooCommerce replaced by the
+// stand-ins in tests/support/fake-wordpress.php: so these check the plugin's own decisions, and not what WordPress and
+// WooCommerce do around them.
 
 use PaymentHoodChecks\World;
 
-// A check for the command line, and nothing a web server should answer with. (The plugin's zip leaves tests/ out.)
-if (PHP_SAPI !== 'cli') {
-    http_response_code(404);
-
-    exit;
-}
-
-define('ABSPATH', dirname(__DIR__) . '/');
-
-require __DIR__ . '/support/fake-wordpress.php';
-// By the path the plugin's own require_once takes, so that loading the plugin below does not declare the class again.
-require_once dirname(__DIR__) . '/includes/class-paymenthood-webhook-signature.php';
-
-$failures   = 0;
-$finished   = false;
-$deliveries = array();
-
-// Code under test that ends the process (an exit where none is expected) must not pass for a clean run.
-register_shutdown_function(static function () use (&$finished): void {
-    if (!$finished) {
-        echo "\nFAIL  the checks ended early: something ended the process before the last check.\n";
-
-        exit(1);
-    }
-});
-
-function check(string $name, bool $condition): void
-{
-    global $failures;
-
-    if (!$condition) {
-        $failures++;
-        echo "FAIL  $name\n";
-
-        return;
-    }
-
-    echo "ok    $name\n";
-}
-
-function section(string $title): void
-{
-    echo "\n$title\n";
-}
+require __DIR__ . '/support/check-kit.php';
 
 /** What PaymentHood sends in webhook-signature, computed here on its own: "v1," and the base64 of the HMAC-SHA256. */
 function sign(string $key, string $id, string $timestamp, string $body): string
@@ -238,51 +195,36 @@ check('headers of other names are none of them', PaymentHood_Webhook_Signature::
     'webhook_timestamp'   => '1614265330',
 )) === $none);
 
+
 // ---------------------------------------------------------------------------------------------------------------------
-section('The webhook handler, through PHP\'s built-in web server');
+section('The event handler: the token and the signature of the app the event names');
 
-/** A port of this machine that nothing listens on. */
-function free_port(): int
+$settings   = connected_settings();
+$live       = array('testmode' => 'no') + $settings;
+$sandboxKey = (string) base64_decode(substr($settings['sandbox_webhook_signing_secret'], 6));
+$liveKey    = (string) base64_decode(substr($settings['live_webhook_signing_secret'], 6));
+$logLines   = array();
+$sentValues = array();
+
+/** A CloudEvent of the merchant API v2, as PaymentHood posts it; a type of null leaves it out. */
+function event(string $app_id, ?string $type = 'payment.updated', array $data = array('paymentId' => PAYMENT_ID, 'revision' => '639010134724410000')): string
 {
-    $socket = stream_socket_server('tcp://127.0.0.1:0');
-    $name   = (string) stream_socket_get_name($socket, false);
-    fclose($socket);
-
-    return (int) substr($name, strrpos($name, ':') + 1);
-}
-
-/** One webhook to the store's webhook address: the answer's status and body, and what the plugin did. */
-function deliver(array $settings, array $headers, string $body, array $store = array()): array
-{
-    global $port, $deliveries;
-
-    $lines = array(
-        'Content-Type: application/json',
-        'X-Check-Store: ' . base64_encode((string) json_encode(array('settings' => $settings) + $store)),
+    $event = array(
+        'specversion'     => '1.0',
+        'id'              => '5f0c7f6e-2a8e-4c86-9a8c-0f1d4a0c2f11',
+        'source'          => '/v2/apps/' . $app_id,
+        'type'            => $type,
+        'subject'         => 'payments/' . ($data['paymentId'] ?? ''),
+        'time'            => '2026-12-02T09:31:12.4410000Z',
+        'datacontenttype' => 'application/json',
+        'data'            => $data,
     );
 
-    foreach ($headers as $name => $value) {
-        $lines[] = $name . ': ' . $value;
+    if ($type === null) {
+        unset($event['type']);
     }
 
-    $context = stream_context_create(array('http' => array(
-        'method'        => 'POST',
-        'header'        => implode("\r\n", $lines),
-        'content'       => $body,
-        'ignore_errors' => true,
-        'timeout'       => 10,
-    )));
-    $answer  = (string) @file_get_contents('http://127.0.0.1:' . $port . '/?wc-api=payment_webhook', false, $context);
-    $status  = function_exists('http_get_last_response_headers') ? (http_get_last_response_headers()[0] ?? '') : ($http_response_header[0] ?? '');
-    $parts   = explode("\n" . World::REPORT_MARKER . "\n", $answer, 2);
-    $did     = json_decode($parts[1] ?? '', true);
-
-    return $deliveries[] = array(
-        'status' => (int) (explode(' ', $status)[1] ?? 0),
-        'body'   => $parts[0],
-        'did'    => is_array($did) ? $did : array('ordersRead' => null, 'orderChanges' => null, 'httpCalls' => null, 'logs' => array()),
-        'sent'   => $headers,
-    );
+    return (string) json_encode($event, JSON_UNESCAPED_SLASHES);
 }
 
 /** The headers PaymentHood sends: the app's webhook token, and the signature made with $key, now or at $time. */
@@ -298,189 +240,603 @@ function signed(string $token, string $key, string $body, ?int $time = null, str
     );
 }
 
-/** The webhook was taken: the order read, its payment asked of PaymentHood with the active app, and the order paid. */
-function taken(array $answer, string $app_id): bool
+/**
+ * One event to the store's webhook address, as WordPress hands it to the plugin: $_SERVER slashed, the body read only
+ * when the handler asks for it (null where $setup says it is too large). Order 42 is a PaymentHood order on hold,
+ * bound to PAYMENT_ID of the sandbox app, unless $setup says otherwise; each app answers that payment as payment()
+ * has it, unless $setup's answers say otherwise.
+ */
+function deliver(array $settings, array $headers, string $body, array $setup = array()): array
 {
-    return $answer['status'] === 200 && $answer['body'] === 'OK' && $answer['did']['ordersRead'] === array(42)
-        && $answer['did']['httpCalls'] === array('GET https://merchant-api.paymenthood.com/api/v1/apps/' . $app_id . '/payments/referenceId:42')
-        && in_array('42 payment_complete', (array) $answer['did']['orderChanges'], true);
+    global $logLines, $sentValues;
+
+    $gateway = store($settings);
+    World::$orders[42] = new WC_Order(42, $setup['status'] ?? 'on-hold', $setup['method'] ?? 'paymenthood', array(
+        'meta'           => $setup['meta'] ?? binding(),
+        'transaction_id' => $setup['transaction_id'] ?? '',
+    ));
+
+    // A store whose WooCommerce reads another id as order 42 (an order-number plugin, say)
+    if (isset($setup['alias'])) {
+        World::$orders[$setup['alias']] = World::$orders[42];
+    }
+
+    foreach (array('sandboxapp', 'liveapp') as $app_id) {
+        World::answer('GET', MERCHANT_API . '/v2/apps/' . $app_id . '/payments/' . ($setup['paymentId'] ?? PAYMENT_ID), 200,
+            payment($setup['payment'] ?? array()));
+    }
+
+    foreach ($setup['answers'] ?? array() as $call => $answer) {
+        World::$answers[$call] = array(array($answer[0], is_string($answer[1]) ? $answer[1] : (string) json_encode($answer[1])));
+    }
+
+    // The payment's reads in turn: the one that finds the order, then the one under the order's lock
+    if (isset($setup['reads'])) {
+        World::$answers['GET ' . MERCHANT_API . '/v2/apps/sandboxapp/payments/' . PAYMENT_ID] = array_map(static function (array $read): array {
+            return array(200, (string) json_encode(payment($read)));
+        }, $setup['reads']);
+    }
+
+    World::$paidStatuses = $setup['paidStatuses'] ?? World::$paidStatuses;
+    World::$failWrites = $setup['failWrites'] ?? false;
+    World::$completeTo = $setup['completeTo'] ?? 'processing';
+    World::$completeAnswer = $setup['completeAnswer'] ?? true;
+    World::$failNotes = $setup['failNotes'] ?? false;
+    World::$failMail = $setup['failMail'] ?? false;
+    World::$lockAnswer = array_key_exists('lockAnswer', $setup) ? $setup['lockAnswer'] : '1';
+    World::$lockError = $setup['lockError'] ?? World::$lockError;
+    World::$failCacheEviction = $setup['failCacheEviction'] ?? false;
+    World::$onCall = $setup['onCall'] ?? array();
+    World::$onNote = $setup['onNote'] ?? null;
+    $server = array('REQUEST_METHOD' => 'POST', 'CONTENT_TYPE' => 'application/json');
+
+    foreach ($headers as $name => $value) {
+        $server['HTTP_' . strtoupper(str_replace('-', '_', $name))] = $value;
+        $sentValues[] = $value;
+        $sentValues[] = (string) substr($value, 7);
+    }
+
+    // A web server that hands these headers to PHP only through getallheaders()
+    if (!empty($setup['headersOnlyInGetallheaders'])) {
+        unset($server['HTTP_WEBHOOK_ID'], $server['HTTP_WEBHOOK_TIMESTAMP'], $server['HTTP_WEBHOOK_SIGNATURE']);
+    }
+
+    // What WordPress does to $_SERVER on every request, before any plugin reads it
+    $_SERVER = add_magic_quotes($server);
+    World::$allHeaders = $headers;
+    $bodyRead = false;
+
+    [$status, $text] = $gateway->handle_payment_event(static function () use ($body, $setup, &$bodyRead): ?string {
+        $bodyRead = true;
+
+        return !empty($setup['tooLarge']) ? null : $body;
+    });
+    $logLines = array_merge($logLines, log_lines());
+    $sentValues[] = $body;
+
+    return array(
+        'status'   => $status,
+        'body'     => $text,
+        'bodyRead' => $bodyRead,
+        'did'      => World::report(),
+        'requests' => World::$requests,
+        'order'    => World::$orders[42],
+        'mails'    => World::$mails,
+        'cleans'   => World::$cacheCleans,
+    );
 }
 
-/** The webhook was refused for its signature with $reason: HTTP 401, no order read or changed, one log line. */
+/**
+ * The event was taken: its payment read from the app it names with that app's key (to find its order, then again under
+ * the order's lock), and order 42 paid with it.
+ */
+function taken(array $answer, string $app_id, string $key): bool
+{
+    $read = 'GET ' . MERCHANT_API . '/v2/apps/' . $app_id . '/payments/' . PAYMENT_ID;
+
+    return $answer['status'] === 200 && $answer['body'] === 'OK'
+        && $answer['did']['httpCalls'] === array($read, $read)
+        && ($answer['requests'][0]['headers']['Authorization'] ?? '') === 'Bearer ' . $key
+        && ($answer['requests'][1]['headers']['Authorization'] ?? '') === 'Bearer ' . $key
+        && in_array('42 payment_complete ' . PAYMENT_ID, $answer['did']['orderChanges'], true);
+}
+
+/** The event was refused before anything of it was acted on: no call, no order read or changed. */
+function untouched(array $answer): bool
+{
+    return $answer['did']['ordersRead'] === array() && $answer['did']['orderChanges'] === array()
+        && $answer['did']['httpCalls'] === array();
+}
+
+/** The event was refused for its signature with $reason: HTTP 401, nothing acted on, one error line with the reason. */
 function refused(array $answer, string $reason): bool
 {
-    $logs = $answer['did']['logs'];
+    $errors = array_values(array_filter($answer['did']['logs'], static function (array $line): bool {
+        return $line['level'] === 'error';
+    }));
 
-    return $answer['status'] === 401 && $answer['body'] === 'Invalid webhook signature'
-        && $answer['did']['ordersRead'] === array() && $answer['did']['orderChanges'] === array() && $answer['did']['httpCalls'] === array()
-        && count($logs) === 1 && $logs[0]['level'] === 'error' && ($logs[0]['context']['reason'] ?? '') === $reason;
+    return $answer['status'] === 401 && $answer['body'] === 'Invalid webhook signature' && untouched($answer)
+        && count($errors) === 1 && ($errors[0]['context']['reason'] ?? '') === $reason;
 }
 
-$port      = free_port();
-$serverLog = sys_get_temp_dir() . '/paymenthood-webhook-check-server.log';
-$server    = proc_open(
-    array(PHP_BINARY, '-S', '127.0.0.1:' . $port, __DIR__ . '/support/webhook-request.php'),
-    array(0 => array('pipe', 'r'), 1 => array('file', $serverLog, 'a'), 2 => array('file', $serverLog, 'a')),
-    $pipes,
-    sys_get_temp_dir()
-);
-$started = false;
+$sandboxEvent = event('sandboxapp');
+$liveEvent    = event('liveapp');
+$sandboxToken = $settings['sandbox_webhook_token'];
+$liveToken    = $settings['live_webhook_token'];
 
-for ($deadline = microtime(true) + 10; !$started && microtime(true) < $deadline; usleep(50000)) {
-    $socket = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.2);
+$answer = deliver($settings, signed($sandboxToken, $sandboxKey, $sandboxEvent), $sandboxEvent);
+check('a sandbox app\'s event, its token and signature, in sandbox mode: taken, its payment read with the sandbox key and the order paid',
+    taken($answer, 'sandboxapp', $settings['sandbox_token']));
+check('the order\'s write runs under its named lock, which is given back', count(World::$locks) >= 2
+    && strpos(World::$locks[0], 'GET paymenthood_order_') === 0 && strpos((string) end(World::$locks), 'RELEASE paymenthood_order_') === 0);
+check('the lock\'s name is of this site\'s database and table prefix, and the order', World::$locks[0] === 'GET paymenthood_order_' . md5('wordpress|wp_42'));
 
-    if ($socket !== false) {
-        fclose($socket);
-        $started = true;
-    }
-}
+$unsubscribed = array_diff_key($settings, array('sandbox_subscribed' => true));
+$answer = deliver($unsubscribed, signed($sandboxToken, $sandboxKey, $sandboxEvent), $sandboxEvent);
+check('an app whose events were not subscribed at the connect: its events taken all the same, as its payments go on',
+    taken($answer, 'sandboxapp', $settings['sandbox_token']));
 
-check('the built-in web server is up', is_resource($server) && $started);
+$oddToken = 'a1%41b2<b>c3';
+$answer = deliver(array('sandbox_webhook_token' => $oddToken) + $settings, array('Authorization' => '  Bearer ' . $oddToken . '  ')
+    + signed($oddToken, $sandboxKey, $sandboxEvent), $sandboxEvent);
+check('a token is compared as it was sent, trimmed alone, never sanitized', taken($answer, 'sandboxapp', $settings['sandbox_token']));
 
-$sandboxKey = random_bytes(32);
-$liveKey    = random_bytes(32);
-$connected  = array(
-    'enabled'                        => 'yes',
-    'testmode'                       => 'yes',
-    'project_id'                     => '5f0c9a1e-2b3c-4d5e-8f90-a1b2c3d4e5f6',
-    'project_name'                   => 'Shop A',
-    'sandbox_app_id'                 => 'sandboxapp',
-    'sandbox_token'                  => 'sandbox.key',
-    'sandbox_webhook_signing_secret' => 'whsec_' . base64_encode($sandboxKey),
-    'sandbox_webhook_token'          => bin2hex(random_bytes(32)),
-    'live_app_id'                    => 'liveapp',
-    'live_token'                     => 'live.key',
-    'live_webhook_signing_secret'    => 'whsec_' . base64_encode($liveKey),
-    'live_webhook_token'             => bin2hex(random_bytes(32)),
-);
-$live          = array('testmode' => 'no') + $connected;
-$sandboxToken  = $connected['sandbox_webhook_token'];
-$webhook       = '{"payment":{"referenceId":"42","paymentState":"Captured"}}';
+$answer = deliver($live, signed($sandboxToken, $sandboxKey, $sandboxEvent), $sandboxEvent);
+check('the same event in live mode: still taken by the sandbox app it names (a mode switch strands nothing)',
+    taken($answer, 'sandboxapp', $settings['sandbox_token']));
 
-$answer = deliver($connected, signed($sandboxToken, $sandboxKey, $webhook), $webhook);
-check('signed with the sandbox app\'s secret, in sandbox mode: taken, and the order is paid, with nothing in the log',
-    taken($answer, 'sandboxapp') && $answer['did']['logs'] === array());
+$answer = deliver($settings, signed($liveToken, $liveKey, $liveEvent), $liveEvent, array('meta' => binding(PAYMENT_ID, 'liveapp', LIVE_SHOP)));
+check('a live app\'s event in sandbox mode: taken by the live app, with the live key', taken($answer, 'liveapp', $settings['live_token']));
 
-$answer = deliver($connected, signed($sandboxToken, $liveKey, $webhook), $webhook);
-check('signed with the live app\'s secret, in sandbox mode: refused, and nothing of any order read or changed', refused($answer, 'mismatch'));
+$answer = deliver($settings, signed($sandboxToken, $liveKey, $sandboxEvent), $sandboxEvent);
+check('a sandbox app\'s event signed with the live shop\'s secret: refused as a mismatch, nothing acted on', refused($answer, 'mismatch'));
 
-$answer = deliver($live, signed($live['live_webhook_token'], $liveKey, $webhook), $webhook);
-check('in live mode, the live app\'s token and secret: taken', taken($answer, 'liveapp'));
+$answer = deliver($settings, signed($liveToken, $liveKey, $sandboxEvent), $sandboxEvent);
+check('the live app\'s token on an event of the sandbox app: refused for the token, before the signature is looked at',
+    $answer['status'] === 401 && $answer['body'] === 'Invalid authorization token' && untouched($answer)
+    && count($answer['did']['logs']) === 1 && ($answer['did']['logs'][0]['context']['reason'] ?? '') === 'Invalid authorization token');
 
-$answer = deliver($live, signed($live['live_webhook_token'], $sandboxKey, $webhook), $webhook);
-check('in live mode, signed with the sandbox app\'s secret: refused', refused($answer, 'mismatch'));
+$answer = deliver($settings, array('Authorization' => 'Bearer ' . bin2hex(random_bytes(32))) + signed($sandboxToken, $sandboxKey, $sandboxEvent), $sandboxEvent);
+check('a token of no app of the store: refused (401) before the body is read, nothing acted on', $answer['status'] === 401
+    && $answer['body'] === 'Invalid authorization token' && untouched($answer) && $answer['bodyRead'] === false);
 
-$answer = deliver($connected, signed($sandboxToken, random_bytes(32), $webhook), $webhook);
+$answer = deliver($settings, array_diff_key(signed($sandboxToken, $sandboxKey, $sandboxEvent), array('Authorization' => true)), $sandboxEvent);
+check('no token at all: refused (401) before the body is read', $answer['status'] === 401 && $answer['bodyRead'] === false && untouched($answer));
+
+$answer = deliver($settings, signed($sandboxToken, $sandboxKey, $sandboxEvent), $sandboxEvent, array('tooLarge' => true));
+check('a body over 64 KB: refused (413), nothing acted on', $answer['status'] === 413 && untouched($answer));
+
+$answer = deliver($settings, signed($sandboxToken, random_bytes(32), $sandboxEvent), $sandboxEvent);
 check('a secret rotated in the console: refused, and the log line says to connect again', refused($answer, 'mismatch')
     && strpos($answer['did']['logs'][0]['message'], 'rotated') !== false
     && strpos($answer['did']['logs'][0]['message'], 'Connect to another project') !== false);
 
-$answer = deliver($connected, signed($sandboxToken, $sandboxKey, $webhook), str_replace('"42"', '"43"', $webhook));
-check('another order in the body than the signed one: refused, and no order is read', refused($answer, 'mismatch'));
+$other = event('sandboxapp', 'payment.updated', array('paymentId' => '06ABQ3Z1M8K2XRWE', 'revision' => '1'));
+$answer = deliver($settings, signed($sandboxToken, $sandboxKey, $sandboxEvent), $other);
+check('another payment in the body than the signed one: refused, and no payment is read', refused($answer, 'mismatch'));
 
-$answer = deliver($connected, array('Authorization' => 'Bearer ' . $sandboxToken), $webhook);
-check('no signature at all: refused as missing, and the log line has the reason alone', refused($answer, 'missing')
-    && $answer['did']['logs'][0]['context'] === array('source' => 'paymenthood', 'reason' => 'missing'));
+$answer = deliver($settings, array('Authorization' => 'Bearer ' . $sandboxToken), $sandboxEvent);
+check('no signature at all: refused as missing, the log line with its reason and app alone', refused($answer, 'missing')
+    && $answer['did']['logs'][0]['context'] === array('source' => 'paymenthood', 'reason' => 'missing', 'environment' => 'sandbox'));
 
-$answer = deliver($connected, array('webhook-timestamp' => 'yesterday') + signed($sandboxToken, $sandboxKey, $webhook), $webhook);
+$answer = deliver($settings, array('webhook-timestamp' => 'yesterday') + signed($sandboxToken, $sandboxKey, $sandboxEvent), $sandboxEvent);
 check('a time that is not a number: refused as malformed', refused($answer, 'malformed'));
 
-$answer     = deliver($connected, signed($sandboxToken, $sandboxKey, $webhook, time() - 400), $webhook);
+$answer     = deliver($settings, signed($sandboxToken, $sandboxKey, $sandboxEvent, time() - 400), $sandboxEvent);
 $difference = $answer['did']['logs'][0]['context']['clock_difference_seconds'] ?? null;
 check('signed 400 seconds ago: refused as outside the window, with the clock difference', refused($answer, 'outside_window')
     && is_int($difference) && $difference >= 400 && $difference <= 410);
 
-$answer     = deliver($connected, signed($sandboxToken, $sandboxKey, $webhook, time() + 400), $webhook);
+$answer     = deliver($settings, signed($sandboxToken, $sandboxKey, $sandboxEvent, time() + 400), $sandboxEvent);
 $difference = $answer['did']['logs'][0]['context']['clock_difference_seconds'] ?? null;
 check('signed 400 seconds ahead: refused as outside the window, the clock difference negative', refused($answer, 'outside_window')
     && is_int($difference) && $difference <= -390 && $difference >= -400);
 
-$answer = deliver($connected, array('Authorization' => 'Bearer ' . $connected['live_webhook_token']) + signed($sandboxToken, $sandboxKey, $webhook), $webhook);
-check('the token comes first: the live app\'s token in sandbox mode is refused for it, before the signature is looked at',
-    $answer['status'] === 401 && $answer['body'] === 'Invalid authorization token' && $answer['did']['ordersRead'] === array()
-    && count($answer['did']['logs']) === 1 && ($answer['did']['logs'][0]['context']['reason'] ?? '') === 'Invalid authorization token');
-
-$headers = signed($sandboxToken, $sandboxKey, $webhook);
-$answer  = deliver($connected, array(
+$headers = signed($sandboxToken, $sandboxKey, $sandboxEvent);
+$answer  = deliver($settings, array(
     'Authorization'     => $headers['Authorization'],
     'Webhook-Id'        => $headers['webhook-id'],
     'WEBHOOK-TIMESTAMP' => $headers['webhook-timestamp'],
     'WebHook-Signature' => $headers['webhook-signature'],
-), $webhook);
-check('header names in other cases: taken', taken($answer, 'sandboxapp'));
+), $sandboxEvent);
+check('header names in other cases: taken', taken($answer, 'sandboxapp', $settings['sandbox_token']));
 
-$answer = deliver($connected, signed($sandboxToken, $sandboxKey, $webhook), $webhook, array('headersOnlyInGetallheaders' => true));
-check('headers that reach PHP only through getallheaders(): taken', taken($answer, 'sandboxapp'));
+$answer = deliver($settings, signed($sandboxToken, $sandboxKey, $sandboxEvent), $sandboxEvent, array('headersOnlyInGetallheaders' => true));
+check('headers that reach PHP only through getallheaders(): taken', taken($answer, 'sandboxapp', $settings['sandbox_token']));
 
-$answer = deliver($connected, signed($sandboxToken, $sandboxKey, $webhook, null, 'msg_"quoted"\\x'), $webhook);
-check('an id with a quote and a backslash, which WordPress slashes in $_SERVER: taken', taken($answer, 'sandboxapp'));
+$answer = deliver($settings, signed($sandboxToken, $sandboxKey, $sandboxEvent, null, 'msg_"quoted"\\x'), $sandboxEvent);
+check('an id with a quote and a backslash, which WordPress slashes in $_SERVER: taken', taken($answer, 'sandboxapp', $settings['sandbox_token']));
 
-$older  = array_diff_key($connected, array('sandbox_webhook_signing_secret' => true, 'live_webhook_signing_secret' => true));
-$answer = deliver($older, array('Authorization' => 'Bearer ' . $sandboxToken), $webhook);
-$logs   = $answer['did']['logs'];
-check('a store connected by an older version, without a signing secret: taken on the token alone', taken($answer, 'sandboxapp'));
-check('with one warning that the signature was not checked, and how to fetch the secret', count($logs) === 1
-    && $logs[0]['level'] === 'warning' && strpos($logs[0]['message'], 'not checked') !== false
-    && strpos($logs[0]['message'], 'Connect to another project') !== false);
+$unsigned = array('sandbox_webhook_signing_secret' => '', 'live_webhook_signing_secret' => '') + $settings;
+$answer   = deliver($unsigned, signed($sandboxToken, '', $sandboxEvent), $sandboxEvent);
+check('a store whose apps hold no signing secret is not connected, and takes no event', $answer['status'] === 401
+    && $answer['bodyRead'] === false && untouched($answer));
 
-$answer = deliver($older, array('Authorization' => 'Bearer ' . $older['live_webhook_token']), $webhook);
-check('and its webhooks with another token are still refused', $answer['status'] === 401
-    && $answer['body'] === 'Invalid authorization token' && $answer['did']['ordersRead'] === array());
+// ---------------------------------------------------------------------------------------------------------------------
+section('The event handler: what an event names');
 
-if (is_resource($server)) {
-    proc_terminate($server);
-    proc_close($server);
+$test   = event('sandboxapp', 'test', array('shopId' => SANDBOX_SHOP));
+$answer = deliver($settings, signed($sandboxToken, $sandboxKey, $test), $test);
+check('a test event: 200, and nothing read or changed', $answer['status'] === 200 && untouched($answer));
+
+$unknown = event('sandboxapp', 'payment.archived');
+$answer  = deliver($settings, signed($sandboxToken, $sandboxKey, $unknown), $unknown);
+check('an event of a type this version does not act on: 200, and nothing read or changed', $answer['status'] === 200 && untouched($answer));
+
+foreach (array('no type' => event('sandboxapp', null), 'an empty type' => event('sandboxapp', '')) as $what => $typeless) {
+    $answer = deliver($settings, signed($sandboxToken, $sandboxKey, $typeless), $typeless);
+    check("a signed event with $what: 400, nothing acted on", $answer['status'] === 400 && untouched($answer));
 }
 
-$values = array(
-    $connected['sandbox_webhook_signing_secret'],
-    $connected['live_webhook_signing_secret'],
+$foreign = event('anotherapp');
+$answer  = deliver($settings, signed($sandboxToken, $sandboxKey, $foreign), $foreign);
+check('an event of an app the store is not connected to: 400, nothing acted on', $answer['status'] === 400 && untouched($answer));
+
+$answer = deliver($settings, signed($sandboxToken, $sandboxKey, 'not json'), 'not json');
+check('a body that is no event: 400, nothing acted on', $answer['status'] === 400 && untouched($answer));
+
+foreach (array('no payment' => array('revision' => '1'), 'a payment id with a slash' => array('paymentId' => '06ABQ3Z1/M8K2XRWD'),
+    'a payment id of 65 characters' => array('paymentId' => str_repeat('A', 65))) as $what => $data) {
+    $nameless = event('sandboxapp', 'payment.updated', $data);
+    $answer   = deliver($settings, signed($sandboxToken, $sandboxKey, $nameless), $nameless);
+    check("an event that names $what: 400, nothing acted on", $answer['status'] === 400 && untouched($answer));
+}
+
+$underscored = event('sandboxapp', 'payment.updated', array('paymentId' => 'pay_06AB-Q3Z1'));
+$answer      = deliver($settings, signed($sandboxToken, $sandboxKey, $underscored), $underscored, array(
+    'paymentId' => 'pay_06AB-Q3Z1',
+    'payment'   => array('paymentId' => 'pay_06AB-Q3Z1'),
+    'meta'      => binding('pay_06AB-Q3Z1'),
+));
+check('a payment id of letters, digits, "_" and "-": one rule everywhere, and the payment is taken', $answer['status'] === 200
+    && $answer['did']['httpCalls'] === array_fill(0, 2, 'GET ' . MERCHANT_API . '/v2/apps/sandboxapp/payments/pay_06AB-Q3Z1')
+    && $answer['order']->get_status() === 'processing');
+
+$paymentUrl = 'GET ' . MERCHANT_API . '/v2/apps/sandboxapp/payments/' . PAYMENT_ID;
+
+foreach (array(
+    'a reference that is not digits'       => array('order-42', array()),
+    'a reference with a leading zero'      => array('042', array()),
+    'a reference with a space'             => array('42 ', array()),
+    'a reference with a plus'              => array('+42', array()),
+    'an empty reference'                   => array('', array()),
+    'a reference of no order of the store' => array('43', array('43')),
+) as $what => [$reference, $read]) {
+    $answer = deliver($settings, signed($sandboxToken, $sandboxKey, $sandboxEvent), $sandboxEvent, array(
+        'payment' => array('referenceId' => $reference),
+    ));
+    check("a payment with $what: 404, and no order changed", $answer['status'] === 404 && $answer['did']['ordersRead'] === $read
+        && $answer['did']['orderChanges'] === array());
+}
+
+$answer = deliver($settings, signed($sandboxToken, $sandboxKey, $sandboxEvent), $sandboxEvent, array('method' => 'cod'));
+check('a payment whose order another gateway took: 404, and the order unchanged', $answer['status'] === 404
+    && $answer['did']['orderChanges'] === array());
+
+$answer = deliver($settings, signed($sandboxToken, $sandboxKey, $sandboxEvent), $sandboxEvent, array(
+    'payment' => array('referenceId' => '43'),
+    'alias'   => '43',
+));
+check('a reference WooCommerce reads as another order (its id is not the reference): 404, that order unchanged', $answer['status'] === 404
+    && $answer['did']['orderChanges'] === array());
+
+$answer = deliver($settings, signed($sandboxToken, $sandboxKey, $sandboxEvent), $sandboxEvent, array(
+    'answers' => array($paymentUrl => array(404, problem(404, 'notFound'))),
+));
+check('a payment PaymentHood does not have for the app: 404 (it can never be taken)', $answer['status'] === 404
+    && $answer['did']['ordersRead'] === array());
+
+foreach (array('answers 500' => array(500, problem(500, 'internalError')), 'cannot be reached' => array(0, '')) as $what => $reply) {
+    $answer = deliver($settings, signed($sandboxToken, $sandboxKey, $sandboxEvent), $sandboxEvent, array('answers' => array($paymentUrl => $reply)));
+    check("a payment read while PaymentHood $what: 503, which PaymentHood sends again", $answer['status'] === 503
+        && $answer['did']['ordersRead'] === array());
+}
+
+foreach (array(
+    'a body that is no JSON object'     => array(200, '<html>maintenance</html>'),
+    'another payment than the one asked' => array(200, payment(array('paymentId' => '06ABQ3Z1M8K2XRWE'))),
+    'a payment with no status'          => array(200, payment(array('status' => null))),
+) as $what => $reply) {
+    $answer = deliver($settings, signed($sandboxToken, $sandboxKey, $sandboxEvent), $sandboxEvent, array('answers' => array($paymentUrl => $reply)));
+    check("PaymentHood answering the payment's read with $what: 502, no order changed", $answer['status'] === 502
+        && $answer['did']['orderChanges'] === array());
+}
+
+$answer = deliver($settings, signed($sandboxToken, $sandboxKey, $sandboxEvent), $sandboxEvent, array('meta' => array()));
+check('an order not bound to its payment yet: 503 (PaymentHood sends it again), and the order unchanged', $answer['status'] === 503
+    && $answer['did']['orderChanges'] === array());
+
+foreach (array(
+    'another payment'                       => binding('06ABQ3Z1M8K2XRWE', 'liveapp', LIVE_SHOP),
+    'this payment of another app'          => binding(PAYMENT_ID, 'liveapp', LIVE_SHOP),
+    'this payment of another shop of the app' => binding(PAYMENT_ID, 'sandboxapp', '7d0e1f2a-3b4c-4d5e-8f60-718293a4b5c6'),
+) as $what => $meta) {
+    $answer = deliver($settings, signed($sandboxToken, $sandboxKey, $sandboxEvent), $sandboxEvent, array('meta' => $meta));
+    $warned = array_filter($answer['did']['logs'], static function (array $line): bool {
+        return $line['level'] === 'warning' && strpos($line['message'], 'bound to another payment, app or shop') !== false;
+    });
+    check("an order bound to $what than the event's: 200, the order unchanged, and the log says so", $answer['status'] === 200
+        && $answer['did']['orderChanges'] === array() && count($warned) === 1);
+}
+
+$answer = deliver($settings, signed($sandboxToken, $sandboxKey, $sandboxEvent), $sandboxEvent, array(
+    'reads' => array(array('status' => 'created', 'readyForFulfillment' => false), array()),
+));
+check('the payment read again under the order\'s lock is the one acted on (an older read never wins)', $answer['status'] === 200
+    && in_array('42 payment_complete ' . PAYMENT_ID, $answer['did']['orderChanges'], true) && in_array(42, $answer['cleans'], true));
+
+$answer = deliver($settings, signed($sandboxToken, $sandboxKey, $sandboxEvent), $sandboxEvent, array(
+    'reads' => array(array(), array('referenceId' => '43')),
+));
+check('a payment that names another order when read again: 422, the order unchanged', $answer['status'] === 422
+    && preg_grep('/^42 (payment_complete|update_status)/', $answer['did']['orderChanges']) === array());
+
+// ---------------------------------------------------------------------------------------------------------------------
+section('The event handler: the payment\'s state on its order');
+
+/** Order 42 after an event of the sandbox app whose payment has these fields. */
+function after(array $payment, string $status = 'on-hold', array $setup = array()): array
+{
+    global $settings, $sandboxKey;
+
+    $event = event('sandboxapp');
+
+    return deliver($settings, signed($settings['sandbox_webhook_token'], $sandboxKey, $event), $event,
+        array('payment' => $payment, 'status' => $status) + $setup);
+}
+
+/** The order's status changes, as the plugin made them. */
+function status_changes(array $answer): array
+{
+    return array_values(array_filter($answer['did']['orderChanges'], static function (string $change): bool {
+        return preg_match('/^42 (payment_complete|update_status|set_transaction_id)/', $change) === 1;
+    }));
+}
+
+/** The notes the plugin added to order 42. */
+function notes(array $answer): array
+{
+    return array_values(preg_grep('/^42 add_order_note /', $answer['did']['orderChanges']));
+}
+
+$answer = after(array());
+$order  = $answer['order'];
+check('captured and ready to fulfil: paid once, the payment\'s id its transaction id', $answer['status'] === 200
+    && status_changes($answer) === array('42 payment_complete ' . PAYMENT_ID) && $order->get_status() === 'processing'
+    && $order->get_transaction_id() === PAYMENT_ID);
+check('with PaymentHood\'s fees and the gateway on the order', $order->get_meta('_app_fee') === 0.25
+    && $order->get_meta('_provider_fee') === 1.04 && $order->get_meta('_net_amount') === 24.21
+    && $order->get_meta('_paymenthood_provider_name') === 'Stripe');
+check('and the capture it is paid by kept on it, which its refund takes back', $order->get_meta('_paymenthood_captured_amount') === '25.50'
+    && $order->get_meta('_paymenthood_captured_currency') === 'USD');
+
+$answer = after(array(), 'processing');
+check('an order paid by hand, with no transaction id: the payment\'s id recorded with a note, its completion not run again',
+    status_changes($answer) === array('42 set_transaction_id ' . PAYMENT_ID) && count(notes($answer)) === 1);
+
+$answer = after(array(), 'completed');
+check('a completed order stays completed, its completion not run again', status_changes($answer) === array('42 set_transaction_id ' . PAYMENT_ID)
+    && $answer['order']->get_status() === 'completed');
+
+$answer = after(array(), 'processing', array('transaction_id' => PAYMENT_ID));
+check('an order paid by hand that has its transaction id already: unchanged', status_changes($answer) === array() && notes($answer) === array());
+
+$answer = after(array('capturedAmount' => array('value' => '20.00', 'currency' => 'USD')), 'pending');
+check('a capture short of the order\'s total: not paid, on hold with a note', status_changes($answer) === array('42 update_status on-hold')
+    && count(preg_grep('/does not cover/', notes($answer))) === 1);
+
+$answer = after(array('capturedAmount' => array('value' => '25.50', 'currency' => 'EUR')));
+check('a capture in another currency: not paid, a note on the order kept on hold', status_changes($answer) === array()
+    && count(preg_grep('/does not cover/', notes($answer))) === 1);
+
+$answer = after(array('capturedAmount' => array('value' => '26.00', 'currency' => 'USD')));
+check('a capture above the order\'s total: paid', status_changes($answer) === array('42 payment_complete ' . PAYMENT_ID));
+
+$answer = after(array('refundedAmount' => array('value' => '25.50', 'currency' => 'USD'), 'readyForFulfillment' => false), 'completed');
+check('captured and refunded whole: refunded, from completed too', status_changes($answer) === array('42 update_status refunded'));
+
+$answer = after(array('refundedAmount' => array('value' => '5.00', 'currency' => 'USD'), 'readyForFulfillment' => false), 'processing');
+check('a part refunded at the provider: a note, the order as it is', status_changes($answer) === array()
+    && count(preg_grep('/5\.00 USD of this payment refunded/', notes($answer))) === 1);
+
+$answer = after(array('pendingOperation' => 'refund', 'readyForFulfillment' => false), 'processing');
+check('captured with a refund on its way: the order stays as it is', status_changes($answer) === array() && notes($answer) === array());
+
+$open   = array('dispute' => array('status' => 'open', 'reason' => 'fraudulent'), 'readyForFulfillment' => false);
+$answer = after($open, 'processing');
+check('a dispute open: a note and the admin mailed, the order\'s status unchanged', status_changes($answer) === array()
+    && count(notes($answer)) === 1 && count($answer['mails']) === 1);
+
+$answer = after($open, 'processing', array('meta' => binding() + array('_paymenthood_noted' => array(PAYMENT_ID . ':dispute:open'))));
+check('the same dispute\'s event again: no second note or mail', notes($answer) === array() && $answer['mails'] === array());
+
+$answer = after(array('dispute' => array('status' => 'lost', 'reason' => 'fraudulent'), 'readyForFulfillment' => false), 'processing');
+check('a dispute lost: failed, and the admin is mailed', status_changes($answer) === array('42 update_status failed')
+    && count($answer['mails']) === 1);
+
+$answer = after(array('dispute' => array('status' => 'won', 'reason' => 'fraudulent')));
+check('a dispute won, ready to fulfil: paid', status_changes($answer) === array('42 payment_complete ' . PAYMENT_ID));
+
+$answer = after(array('review' => array('status' => 'held', 'reasons' => array('velocity')), 'readyForFulfillment' => false));
+check('captured but held for review: the order stays on hold, unchanged', status_changes($answer) === array()
+    && $answer['order']->get_status() === 'on-hold');
+
+$answer = after(array('lastOperationResult' => 'unknown', 'readyForFulfillment' => false));
+check('captured but not ready for another reason: unchanged', status_changes($answer) === array());
+
+foreach (array('failed', 'canceled', 'expired') as $status) {
+    $answer = after(array('status' => $status, 'readyForFulfillment' => false, 'capturedAmount' => null, 'fees' => null));
+    check("$status: cancelled", status_changes($answer) === array('42 update_status cancelled'));
+}
+
+$answer = after(array('status' => 'failed', 'readyForFulfillment' => false), 'processing');
+check('a paid order is never cancelled by a failed payment', status_changes($answer) === array()
+    && $answer['order']->get_status() === 'processing');
+
+$answer = after(array('status' => 'failed', 'readyForFulfillment' => false), 'shipped', array('paidStatuses' => array('processing', 'completed', 'shipped')));
+check('nor one of a custom paid status', status_changes($answer) === array() && $answer['order']->get_status() === 'shipped');
+
+foreach (array('created', 'pending', 'authorized') as $status) {
+    $answer = after(array('status' => $status, 'readyForFulfillment' => false), 'pending');
+    check("$status: an order still pending goes on hold", status_changes($answer) === array('42 update_status on-hold'));
+}
+
+$answer = after(array('status' => 'pending', 'readyForFulfillment' => false), 'processing');
+check('a paid order never goes back on hold', status_changes($answer) === array());
+
+foreach (array('cancelled', 'failed', 'refunded') as $status) {
+    $answer = after(array(), $status);
+    check("a $status order never changes its status", $answer['status'] === 200 && status_changes($answer) === array()
+        && $answer['order']->get_status() === $status);
+}
+
+$answer = after(array(), 'cancelled');
+check('a capture for an order cancelled here: 200, the order left cancelled, and a note and a mail tell the money received',
+    $answer['status'] === 200 && status_changes($answer) === array()
+    && count(preg_grep('/captured 25\.50 USD for this order, which is cancelled here/', notes($answer))) === 1
+    && count($answer['mails']) === 1 && strpos($answer['mails'][0]['subject'], 'Payment received for ended order #42') !== false);
+
+$answer = after(array(), 'failed', array('meta' => binding() + array('_paymenthood_noted' => array(PAYMENT_ID . ':captured-after-end'))));
+check('the same capture\'s event again: no second note or mail', $answer['status'] === 200 && notes($answer) === array() && $answer['mails'] === array());
+
+$answer = after(array(), 'cancelled', array('failNotes' => true));
+check('its note WooCommerce did not add: 500, so the event comes again, and no mail yet', $answer['status'] === 500 && $answer['mails'] === array());
+
+$answer = after(array('pendingOperation' => 'refund', 'readyForFulfillment' => false), 'cancelled');
+check('a capture whose refund is on its way, for a cancelled order: nothing told', notes($answer) === array() && $answer['mails'] === array());
+
+$answer = after(array(), 'refunded');
+check('a capture for an order refunded here: nothing told', notes($answer) === array() && $answer['mails'] === array());
+
+$answer = after(array('status' => 'archived'));
+check('a payment status this version does not know: 200 (logged), the order unchanged', $answer['status'] === 200
+    && status_changes($answer) === array() && count(array_filter($answer['did']['logs'], static function (array $line): bool {
+        return strpos($line['message'], 'one this version does not know') !== false;
+    })) === 1);
+
+foreach (array('no captured amount' => array('capturedAmount' => null), 'a captured amount with no currency' => array('capturedAmount' => array('value' => '25.50'))) as $what => $fields) {
+    $answer = after($fields, 'pending');
+    check("captured, ready, but $what: nothing completed, and never on the amount asked for", $answer['status'] === 200
+        && status_changes($answer) === array() && notes($answer) === array());
+}
+
+$answer = after(array(), 'on-hold', array('completeTo' => 'on-hold'));
+check('a completion WooCommerce saved with no paid status: 500, sent again', $answer['status'] === 500);
+
+$answer = after(array(), 'on-hold', array('completeAnswer' => false));
+check('a completion WooCommerce answered as failed (a hook threw after the save): 500, sent again, and the log says so',
+    $answer['status'] === 500 && count(array_filter($answer['did']['logs'], static function (array $line): bool {
+        return $line['level'] === 'error' && strpos($line['message'], 'did not complete the order') !== false;
+    })) === 1);
+
+$answer = after(array('refundedAmount' => array('value' => '25.50', 'currency' => 'EUR'), 'readyForFulfillment' => false), 'processing');
+check('refunded in another currency than captured: nothing done, a person\'s to judge', status_changes($answer) === array() && notes($answer) === array());
+
+foreach (array(
+    'a refunded amount that does not read as money' => array('refundedAmount' => array('value' => '5.0.0', 'currency' => 'USD')),
+    'a refunded amount with no currency'            => array('refundedAmount' => array('value' => '25.50')),
+    'a captured amount that does not read as money' => array('capturedAmount' => array('value' => 'abc', 'currency' => 'USD')),
+) as $what => $fields) {
+    $answer = after($fields);
+    check("captured, with $what: nothing done (200, logged), never read as none", $answer['status'] === 200
+        && status_changes($answer) === array() && notes($answer) === array() && count(array_filter($answer['did']['logs'], static function (array $line): bool {
+            return strpos($line['message'], 'does not read as money') !== false;
+        })) === 1);
+}
+
+$answer = after(array('refundedAmount' => array('value' => '5.00', 'currency' => 'USD'), 'dispute' => array('status' => 'open', 'reason' => 'fraudulent'),
+    'readyForFulfillment' => false), 'processing');
+check('an open dispute and a part refunded: the dispute told first', count(preg_grep('/Payment disputed/', notes($answer))) === 1
+    && count($answer['mails']) === 1);
+
+$told = binding() + array('_paymenthood_noted' => array(PAYMENT_ID . ':dispute:open', PAYMENT_ID . ':refund:5.00 USD'));
+$answer = after($open, 'processing', array('meta' => $told));
+check('every category told of a payment is remembered, not the last one alone: the dispute not told again', notes($answer) === array()
+    && $answer['mails'] === array());
+
+$answer = after(array('refundedAmount' => array('value' => '5.00', 'currency' => 'USD'), 'readyForFulfillment' => false), 'processing', array('meta' => $told));
+check('nor the part refunded', notes($answer) === array());
+
+$answer = after($open, 'processing', array('meta' => binding() + array('_paymenthood_noted' => array('06ABQ3Z1M8K2XRWE:dispute:open'))));
+check('what was told of another payment does not count for this one', count(notes($answer)) === 1);
+
+$answer = after(array('refundedAmount' => array('value' => '5.00', 'currency' => 'USD'), 'readyForFulfillment' => false), 'processing',
+    array('meta' => binding() + array('_paymenthood_noted' => array(PAYMENT_ID . ':dispute:open'))));
+check('a category told after another: both remembered', count(notes($answer)) === 1
+    && $answer['order']->get_meta('_paymenthood_noted') === array(PAYMENT_ID . ':dispute:open', PAYMENT_ID . ':refund:5.00 USD'));
+
+$answer = after($open, 'processing', array('failNotes' => true));
+check('a note WooCommerce did not add: 500, not remembered as told, so the event comes again and tells it',
+    $answer['status'] === 500 && $answer['order']->get_meta('_paymenthood_noted') === '' && $answer['mails'] === array());
+
+$answer = after(array('refundedAmount' => array('value' => '5.00', 'currency' => 'USD'), 'readyForFulfillment' => false), 'processing', array(
+    'meta'   => binding() + array('_paymenthood_noted' => array(PAYMENT_ID . ':dispute:open')),
+    'onNote' => static function (): void {
+        // Another request remembers what it told as this note is added
+        World::$orders[42]->update_meta_data('_paymenthood_noted', array(PAYMENT_ID . ':dispute:open', PAYMENT_ID . ':refund:06ABQ5R2PZK8M1TD:succeeded'));
+    },
+));
+check('what is told is merged into the list as a fresh read of the order has it, another request\'s kept',
+    $answer['order']->get_meta('_paymenthood_noted') === array(PAYMENT_ID . ':dispute:open', PAYMENT_ID . ':refund:06ABQ5R2PZK8M1TD:succeeded',
+        PAYMENT_ID . ':refund:5.00 USD'));
+
+$answer = after(array(), 'on-hold', array('failCacheEviction' => true));
+check('an order whose cache could not be emptied: 500, the order unchanged, as a read that may be older is never taken for fresh',
+    $answer['status'] === 500 && status_changes($answer) === array());
+
+$answer = after(array(), 'on-hold', array('onCall' => array('GET ' . MERCHANT_API . '/v2/apps/sandboxapp/payments/' . PAYMENT_ID => array(
+    null,
+    static function (): void {
+        // Cancelled by the admin while the payment is read under the order's lock
+        World::$orders[42] = new WC_Order(42, 'cancelled', 'paymenthood', array('meta' => binding()));
+    },
+))));
+check('the order read after the payment\'s read decides, never one read before it: a cancelled order is not paid',
+    $answer['status'] === 200 && preg_grep('/payment_complete/', $answer['did']['orderChanges']) === array()
+    && $answer['order']->get_status() === 'cancelled');
+
+$answer = after($open, 'processing', array('failMail' => true));
+check('a dispute mail that could not be sent: logged as such', count(array_filter($answer['did']['logs'], static function (array $line): bool {
+    return $line['level'] === 'error' && strpos($line['message'], 'could not be sent') !== false;
+})) === 1);
+
+$answer = after(array(), 'on-hold', array('failWrites' => true));
+check('WooCommerce not completing the payment: 500, which PaymentHood sends again', $answer['status'] === 500);
+
+$answer = after(array('status' => 'failed', 'readyForFulfillment' => false), 'on-hold', array('failWrites' => true));
+check('WooCommerce not saving a status: 500', $answer['status'] === 500);
+
+$answer = after(array(), 'on-hold', array('lockAnswer' => '0'));
+check('an order another request holds the lock of: 500, the order unchanged', $answer['status'] === 500
+    && status_changes($answer) === array());
+
+$answer = after(array(), 'on-hold', array('lockAnswer' => null, 'lockError' => 'Lock wait timeout exceeded; try restarting transaction'));
+check('an error of the database\'s at the lock: 500, the order unchanged', $answer['status'] === 500 && status_changes($answer) === array());
+
+$answer = after(array(), 'on-hold', array('lockAnswer' => null));
+check('a database without named locks: the order still paid, a warning logged', status_changes($answer) === array('42 payment_complete ' . PAYMENT_ID)
+    && count(array_filter($answer['did']['logs'], static function (array $line): bool {
+        return $line['level'] === 'warning' && strpos($line['message'], 'no named lock') !== false;
+    })) >= 1);
+
+$found = secrets_in($logLines, array_merge($sentValues, array(
+    $settings['sandbox_token'],
+    $settings['live_token'],
+    $settings['sandbox_webhook_signing_secret'],
+    $settings['live_webhook_signing_secret'],
     base64_encode($sandboxKey),
     base64_encode($liveKey),
-    $connected['sandbox_webhook_token'],
-    $connected['live_webhook_token'],
-    $webhook,
-    substr((string) json_encode($webhook), 1, -1),
-);
-$written = array();
-
-foreach ($deliveries as $delivery) {
-    foreach (array('webhook-id', 'webhook-timestamp', 'webhook-signature', 'Webhook-Id', 'WEBHOOK-TIMESTAMP', 'WebHook-Signature') as $name) {
-        if (isset($delivery['sent'][$name])) {
-            $values[] = $delivery['sent'][$name];
-            $values[] = substr($delivery['sent'][$name], 3);
-        }
-    }
-
-    foreach ($delivery['did']['logs'] as $line) {
-        $written[] = $line['message'] . ' ' . json_encode($line['context'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-    }
-}
-
-$found = array();
-
-foreach (array_unique($values) as $secretValue) {
-    foreach ($written as $line) {
-        if (strlen($secretValue) >= 8 && strpos($line, $secretValue) !== false) {
-            $found[] = $secretValue;
-        }
-    }
-}
-
-check(sprintf('no log line holds a secret, a token, a header\'s value or the body (%d lines, %d values)', count($written), count($values))
-    . ($found === array() ? '' : ': found ' . implode(', ', array_slice(array_unique($found), 0, 3))),
-    $found === array() && count($written) >= 10);
+    $sandboxToken,
+    $liveToken,
+)));
+check(sprintf('no log line holds a key, a secret, a token, a header\'s value or the body (%d lines)', count($logLines))
+    . ($found === array() ? '' : ': found ' . implode(', ', array_slice($found, 0, 3))), $found === array() && count($logLines) >= 40);
 
 // ---------------------------------------------------------------------------------------------------------------------
 section('An order in the address: the plugin has no page of its own that takes one');
 
-World::$options['woocommerce_paymenthood_settings'] = $connected;
-World::$hooks = array();
-
-require dirname(__DIR__) . '/paymenthood.php';
-
-paymenthood_init_gateway_class();
-new PaymentHood_Gateway();
+World::$hooks = $plugin_file_hooks;
+store(connected_settings());
 
 $reachable = array_values(array_filter(World::$hooks, static function (string $hook): bool {
     return preg_match('/^(woocommerce_api_|wp_ajax_|admin_post_)/', $hook) === 1
@@ -501,7 +857,4 @@ check('a request reaches the plugin only at the webhook, the connect\'s return, 
         'wp_ajax_paymenthood_provider_icon',
     ));
 
-echo "\n" . ($failures === 0 ? 'All checks passed.' : "$failures check(s) FAILED.") . "\n";
-$finished = true;
-
-exit($failures === 0 ? 0 : 1);
+finish();

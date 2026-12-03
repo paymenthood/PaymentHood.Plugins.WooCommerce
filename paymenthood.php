@@ -3,7 +3,7 @@
  * Plugin Name:          PaymentHood
  * Plugin URI:           https://www.paymenthood.com/integrations/woocommerce/
  * Description:          Accept payments via PaymentHood — a flexible, multi-provider payment gateway for WooCommerce.
- * Version:              1.1.0
+ * Version:              1.2.0
  * Author:               OmegaHood LLC
  * Author URI:           https://www.paymenthood.com/about/
  * Developer:            OmegaHood LLC
@@ -27,7 +27,7 @@ defined( 'ABSPATH' ) || exit;
 // The plugin's version, as the header above says. Every stylesheet, script and image the plugin serves carries it
 // (?ver=), so shops and their caches take the new files with the release that brings them. Raise it with the header,
 // readme.txt's Stable tag and both changelogs: tests/version-check.php fails when they differ.
-define('PAYMENTHOOD_VERSION', '1.1.0');
+define('PAYMENTHOOD_VERSION', '1.2.0');
 define('PAYMENTHOOD_PLUGIN_FILE', __FILE__);
 
 // The address of one of the plugin's files with its version, for an image: WordPress adds the version only to the
@@ -218,26 +218,62 @@ function paymenthood_init_gateway_class()
 		/**
 		 * Every setting a connect writes and a disconnect removes. They are written
 		 * together and removed together, so the store never holds something of one
-		 * project beside something of another.
+		 * project beside something of another. Each app's token is its shop's key of
+		 * PaymentHood's merchant API v2 (ph_sandbox_..., ph_live_...); its "subscribed"
+		 * is written once its shop's events are set to come to the store.
 		 */
 		protected const CONNECTION_SETTING_KEYS = array(
 			'project_id',
 			'project_name',
 			'sandbox_app_id',
 			'sandbox_token',
+			'sandbox_shop_id',
 			'sandbox_webhook_signing_secret',
 			'sandbox_webhook_token',
+			'sandbox_subscribed',
 			'live_app_id',
 			'live_token',
+			'live_shop_id',
 			'live_webhook_signing_secret',
 			'live_webhook_token',
+			'live_subscribed',
 		);
 
-		protected string $app_id;
-		protected string $token;
-		protected string $webhook_token;
-		protected string $webhook_signing_secret;
-		protected string $hosted_page_id;
+		/**
+		 * A payment's id, wherever the plugin reads or keeps one (PaymentHood's are 16 of
+		 * these characters).
+		 */
+		protected const PAYMENT_ID_PATTERN = '/^[A-Za-z0-9_-]{1,64}$/D';
+
+		/**
+		 * The largest event body read, in bytes: PaymentHood's events are a few hundred.
+		 */
+		protected const EVENT_BODY_LIMIT = 65536;
+
+		// What putting a payment on its order came to (apply_payment_to_order()): the order
+		// changed; nothing to change, on purpose; a payment that cannot be put on it; or a
+		// change that may go through later (the order busy, or WooCommerce not saving it).
+		protected const APPLIED = 'done';
+		protected const UNCHANGED = 'noop';
+		protected const INVALID = 'invalid';
+		protected const RETRY = 'retry';
+
+		// What adding a note once came to (add_order_note_once()): added now; told before;
+		// or not added, to be tried again.
+		protected const NOTE_ADDED = 'added';
+		protected const NOTE_TOLD_BEFORE = 'told';
+		protected const NOTE_FAILED = 'failed';
+
+		/**
+		 * The payment statuses a checkout session can be made for: the payer may still pay.
+		 */
+		protected const OPEN_PAYMENT_STATUSES = array('created', 'pending');
+
+		/**
+		 * The payment statuses after which an order takes no new payment: paid, or ended unpaid.
+		 */
+		protected const TERMINAL_PAYMENT_STATUSES = array('captured', 'failed', 'canceled', 'expired');
+
 		protected bool $connect_forms_needed = false;
 		protected PaymentHood_App_Service $app_service;
 		protected PaymentHood_Payment_Service $payment_service;
@@ -264,11 +300,6 @@ function paymenthood_init_gateway_class()
 			$this->enabled = $this->get_option('enabled');
 
 			$this->testmode = 'yes' === $this->get_option('testmode');
-			$this->app_id = $this->testmode ? $this->get_option('sandbox_app_id') : $this->get_option('live_app_id');
-			$this->token = $this->testmode ? $this->get_option('sandbox_token') : $this->get_option('live_token');
-			$this->webhook_token = $this->testmode ? $this->get_option('sandbox_webhook_token') : $this->get_option('live_webhook_token');
-			$this->webhook_signing_secret = $this->testmode ? $this->get_option('sandbox_webhook_signing_secret') : $this->get_option('live_webhook_signing_secret');
-			$this->hosted_page_id = $this->testmode ? $this->get_option('sandbox_hosted_page_id') : $this->get_option('live_hosted_page_id');
 			$service_logger = function ($message, $level = 'info', $context = array()) {
 				$this->log($message, $level, $context);
 			};
@@ -298,20 +329,16 @@ function paymenthood_init_gateway_class()
 			// Show PaymentHood payment ID in the admin order edit panel
 			add_action('woocommerce_admin_order_data_after_order_details', array($this, 'render_admin_order_payment_id'));
 
-			// Show manual refund warning banner at the top of the admin order edit page
-			add_action('admin_notices', array($this, 'render_manual_refund_admin_notice'));
-
 			// Handles payment state and order status on order received (thank you) page
 			add_action('woocommerce_thankyou', array($this, 'thankyou_page_handler'));
 			add_action('woocommerce_order_details_after_order_table', array($this, 'render_paymenthood_order_payment_box'));
 			add_filter('woocommerce_available_payment_gateways', array($this, 'restrict_order_pay_gateways_to_paymenthood'), 20);
 			add_filter('woocommerce_order_needs_payment', array($this, 'prevent_terminal_paymenthood_order_payment'), 20, 3);
 
-			// Add sandbox badge to checkout title and customer-facing order detail
-			if ($this->testmode) {
-				add_filter('woocommerce_gateway_title', array($this, 'add_sandbox_badge_to_title'), 10, 2);
-				add_filter('woocommerce_order_get_payment_method_title', array($this, 'add_sandbox_badge_to_order_payment_title'), 10, 2);
-			}
+			// The sandbox badge on the checkout's title and on a customer's order: an order's
+			// by the app of its payment, a new order's by the store's mode
+			add_filter('woocommerce_gateway_title', array($this, 'add_sandbox_badge_to_title'), 10, 2);
+			add_filter('woocommerce_order_get_payment_method_title', array($this, 'add_sandbox_badge_to_order_payment_title'), 10, 2);
 		}
 
 		protected function get_active_environment_label(): string
@@ -340,34 +367,523 @@ function paymenthood_init_gateway_class()
 
 		protected function get_missing_active_environment_settings(): array
 		{
+			$settings = get_option('woocommerce_' . $this->id . '_settings', array());
+			$settings = is_array($settings) ? $settings : array();
+			$environment = $this->get_active_environment_label();
 			$missing = array();
 
-			if ($this->app_id === '') {
-				$missing[] = 'app_id';
+			foreach (array('app_id', 'shop_id', 'webhook_token', 'webhook_signing_secret') as $part) {
+				if (empty($settings[$environment . '_' . $part])) {
+					$missing[] = $part;
+				}
 			}
 
-			if ($this->token === '') {
-				$missing[] = 'token';
+			if (!PaymentHood_Payment_Service::is_v2_key($settings[$environment . '_token'] ?? '')) {
+				$missing[] = 'v2_key';
+			}
+
+			if (($settings[$environment . '_subscribed'] ?? '') !== 'yes') {
+				$missing[] = 'event_subscription';
 			}
 
 			return $missing;
 		}
 
-		protected function get_missing_environment_settings(string $environment): array
+		/**
+		 * The connected apps by environment, each with what calls it and checks its
+		 * events: its id, its shop's key and id, its webhook token and signing secret, and
+		 * whether its events are subscribed. An app lacking any of the others is not
+		 * connected: an app whose stored key is not a merchant API v2 key (an earlier
+		 * version stored v1 tokens) among them, and nothing is sent with that key. A
+		 * connected app takes its events, its payers' returns and its refunds whatever
+		 * its subscription: only a new checkout waits for it.
+		 *
+		 * @return array<string, array{environment: string, app_id: string, key: string, shop_id: string, webhook_token: string, webhook_signing_secret: string, subscribed: bool}>
+		 */
+		protected function get_connected_apps(): array
 		{
 			$settings = get_option('woocommerce_' . $this->id . '_settings', array());
-			$prefix = $environment === 'live' ? 'live' : 'sandbox';
-			$missing = array();
+			$settings = is_array($settings) ? $settings : array();
+			$apps = array();
 
-			if (empty($settings[$prefix . '_app_id'])) {
-				$missing[] = 'app ID';
+			foreach (array('sandbox', 'live') as $environment) {
+				$app = array(
+					'environment' => $environment,
+					'app_id' => (string) ($settings[$environment . '_app_id'] ?? ''),
+					'key' => (string) ($settings[$environment . '_token'] ?? ''),
+					'shop_id' => (string) ($settings[$environment . '_shop_id'] ?? ''),
+					'webhook_token' => (string) ($settings[$environment . '_webhook_token'] ?? ''),
+					'webhook_signing_secret' => (string) ($settings[$environment . '_webhook_signing_secret'] ?? ''),
+					'subscribed' => ($settings[$environment . '_subscribed'] ?? '') === 'yes',
+				);
+
+				if (
+					$app['app_id'] !== '' && $app['shop_id'] !== '' && $app['webhook_token'] !== ''
+					&& $app['webhook_signing_secret'] !== '' && PaymentHood_Payment_Service::is_v2_key($app['key'])
+				) {
+					$apps[$environment] = $app;
+				}
 			}
 
-			if (empty($settings[$prefix . '_token'])) {
-				$missing[] = 'token';
+			return $apps;
+		}
+
+		/**
+		 * The app of the active environment, which new payments are made in: null while it
+		 * is not connected, or its events are not subscribed (its subscription failed at
+		 * the connect, which connecting again tries again), as its orders would not follow
+		 * their payments.
+		 */
+		protected function get_active_app(): ?array
+		{
+			$app = $this->get_connected_apps()[$this->get_active_environment_label()] ?? null;
+
+			return $app !== null && $app['subscribed'] ? $app : null;
+		}
+
+		/**
+		 * The payment the order is bound to, by its app, its shop and its id, as they were
+		 * saved together when the payment was made: empty strings where it has none yet.
+		 * An order is bound to one payment, for good.
+		 *
+		 * @return array{app_id: string, shop_id: string, payment_id: string}
+		 */
+		protected function get_order_binding(WC_Order $order): array
+		{
+			$payment_id = (string) $order->get_meta('_payment_service_payment_id');
+
+			return array(
+				'app_id' => (string) $order->get_meta('_paymenthood_app_id'),
+				'shop_id' => (string) $order->get_meta('_paymenthood_shop_id'),
+				'payment_id' => $this->is_payment_id($payment_id) ? $payment_id : '',
+			);
+		}
+
+		/**
+		 * Whether the order is bound to this payment of this app and shop.
+		 */
+		protected function is_bound_to(WC_Order $order, array $app, string $payment_id): bool
+		{
+			return $this->get_order_binding($order) === array(
+				'app_id' => $app['app_id'],
+				'shop_id' => $app['shop_id'],
+				'payment_id' => $payment_id,
+			);
+		}
+
+		/**
+		 * The connected app of the order's payment: the app and shop it is bound to, so a
+		 * switch between sandbox and live strands no order. Null for an order bound to
+		 * none, or to an app or a shop the store holds no key of (any more).
+		 */
+		protected function get_order_app(WC_Order $order): ?array
+		{
+			$binding = $this->get_order_binding($order);
+
+			if ($binding['payment_id'] === '') {
+				return null;
 			}
 
-			return $missing;
+			foreach ($this->get_connected_apps() as $app) {
+				if ($app['app_id'] === $binding['app_id'] && $app['shop_id'] === $binding['shop_id']) {
+					return $app;
+				}
+			}
+
+			return null;
+		}
+
+		/**
+		 * Binds the order to its payment: its app, its shop and its id, saved together, once,
+		 * under the order's lock, with the note that the payment was made. An order bound to
+		 * another payment keeps that one, and this binding is refused.
+		 *
+		 * @return string 'bound', 'conflict' (the order is another payment's), or 'busy' (its
+		 *                lock, or a fresh read of it, could not be had).
+		 */
+		protected function bind_payment(int $order_id, array $app, string $payment_id): string
+		{
+			[$locked, $result] = $this->with_order_lock($order_id, function () use ($order_id, $app, $payment_id): string {
+				$order = $this->read_order_fresh($order_id);
+
+				if ($order === null) {
+					return 'busy';
+				}
+
+				if (!$this->is_paymenthood_order($order)) {
+					return 'conflict';
+				}
+
+				if ($this->get_order_binding($order)['payment_id'] !== '') {
+					return $this->is_bound_to($order, $app, $payment_id) ? 'bound' : 'conflict';
+				}
+
+				$order->update_meta_data('_paymenthood_app_id', $app['app_id']);
+				$order->update_meta_data('_paymenthood_shop_id', $app['shop_id']);
+				$order->update_meta_data('_payment_service_payment_id', $payment_id);
+				$order->save();
+				$order->add_order_note(
+					sprintf(
+						/* translators: %s: PaymentHood payment ID. */
+						__( 'PaymentHood payment initiated. Payment ID: %s', 'paymenthood' ),
+						$payment_id
+					),
+					0,
+					true
+				);
+
+				return 'bound';
+			});
+
+			if (!$locked) {
+				return 'busy';
+			}
+
+			if ($result === 'conflict') {
+				$this->log('Payment not bound: the order is bound to another payment', 'error', array(
+					'order_id' => $order_id,
+					'payment_id' => $payment_id,
+				));
+			}
+
+			return $result;
+		}
+
+		/**
+		 * The order as the database holds it now, past WordPress's and WooCommerce's caches:
+		 * another request may have changed it since this one read it. Null where the
+		 * order's cache could not be emptied: a read that may be older is never taken as
+		 * fresh, and the caller tries again.
+		 *
+		 * @return WC_Order|false|null
+		 */
+		protected function read_order_fresh(int $order_id)
+		{
+			if (function_exists('clean_post_cache')) {
+				clean_post_cache($order_id);
+			}
+
+			// The order cache of WooCommerce's own order tables (HPOS)
+			if (function_exists('wc_get_container') && class_exists('\Automattic\WooCommerce\Caches\OrderCache')) {
+				try {
+					$cache = wc_get_container()->get(\Automattic\WooCommerce\Caches\OrderCache::class);
+
+					if (is_object($cache) && method_exists($cache, 'remove')) {
+						$cache->remove($order_id);
+					}
+				} catch (\Throwable $e) {
+					$this->log('The order\'s cache could not be emptied: the order is read again later', 'warning', array(
+						'order_id' => $order_id,
+					));
+
+					return null;
+				}
+			}
+
+			return wc_get_order($order_id);
+		}
+
+		/**
+		 * Runs $write while this request holds the order's lock: MySQL's named lock, which a
+		 * request that dies gives up with its connection. So two requests (an event and the
+		 * payer's return, say) never change one order at once, and each reads the order
+		 * again under it before it writes.
+		 *
+		 * @return array{0: bool, 1: mixed} Whether the lock was had within 10 seconds, and
+		 *                                  what $write answered.
+		 */
+		protected function with_order_lock(int $order_id, callable $write): array
+		{
+			global $wpdb;
+
+			// A named lock is the database server's: the database's name and the site's table
+			// prefix keep it this site's
+			$name = 'paymenthood_order_' . md5((string) $wpdb->dbname . '|' . $wpdb->prefix . $order_id);
+			$locked = $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, %d)', $name, 10)); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- A lock, not data.
+
+			if ((string) $locked !== '1') {
+				$error = (string) $wpdb->last_error;
+
+				// A database that has no named locks at all (SQLite, say): the writes go on
+				// unlocked, rather than the store taking no payment. Any other failure of the
+				// lock (an error of the server's, a wait that ran out) is one to try again.
+				if ($locked === null && preg_match('/GET_LOCK.*(does not exist|no such function)|no such function:\s*GET_LOCK/i', $error) === 1) {
+					$this->log('The database takes no named lock: an order\'s change runs without one', 'warning', array(
+						'order_id' => $order_id,
+					));
+
+					return array(true, $write());
+				}
+
+				$this->log('The order\'s lock could not be had: another request holds it, or the database refused it', 'warning', array(
+					'order_id' => $order_id,
+					'database_error' => substr($error, 0, 200),
+				));
+
+				return array(false, null);
+			}
+
+			try {
+				return array(true, $write());
+			} finally {
+				$wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $name)); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- A lock, not data.
+			}
+		}
+
+		/**
+		 * Puts an order that is still pending on hold, under its lock: its payer has paid it
+		 * and awaits its confirmation.
+		 *
+		 * @return bool Whether the order is past pending: false where the lock timed out or
+		 *              WooCommerce did not save the status.
+		 */
+		protected function hold_pending_order(int $order_id): bool
+		{
+			[$locked, $held] = $this->with_order_lock($order_id, function () use ($order_id): bool {
+				$order = $this->read_order_fresh($order_id);
+
+				if ($order === null) {
+					return false;
+				}
+
+				if ($order instanceof WC_Order && $order->get_status() === 'pending') {
+					return (bool) $order->update_status('on-hold', __( 'Pending payment in PaymentHood.', 'paymenthood' ));
+				}
+
+				return true;
+			});
+
+			return $locked && $held;
+		}
+
+		/**
+		 * One rule for a payment's id, wherever one is read, kept or sent.
+		 *
+		 * @param mixed $value
+		 */
+		protected function is_payment_id($value): bool
+		{
+			return is_string($value) && preg_match(self::PAYMENT_ID_PATTERN, $value) === 1;
+		}
+
+		/**
+		 * Whether PaymentHood's answer is a payment the plugin can act on: the one asked for
+		 * (where one was), with a status and a reference.
+		 *
+		 * @param mixed $payment
+		 */
+		protected function is_usable_payment($payment, string $payment_id = ''): bool
+		{
+			return is_array($payment)
+				&& $this->is_payment_id($payment['paymentId'] ?? null)
+				&& ($payment_id === '' || $payment['paymentId'] === $payment_id)
+				&& is_string($payment['status'] ?? null) && $payment['status'] !== ''
+				&& is_string($payment['referenceId'] ?? null);
+		}
+
+		/**
+		 * Whether a payment is of the order's amount and currency, to the cent.
+		 */
+		protected function is_payment_of_order(array $payment, WC_Order $order): bool
+		{
+			$order_cents = $this->parse_cents($order->get_total());
+
+			return $order_cents !== null
+				&& ($payment['amount']['currency'] ?? null) === (string) $order->get_currency()
+				&& $this->get_money_cents($payment['amount'] ?? null) === $order_cents;
+		}
+
+		/**
+		 * Whether an order status is a paid one, custom paid statuses included.
+		 */
+		protected function is_paid_status(string $status): bool
+		{
+			return in_array($status, wc_get_is_paid_statuses(), true);
+		}
+
+		/**
+		 * An amount in whole cents, as PaymentHood takes money in every currency: its
+		 * decimal string validated as it was given, never rounded first, so 9.999 is no
+		 * amount, never 10.00. Null for anything else: more than two decimals, a sign, an
+		 * exponent, no number, or more cents than this PHP's int holds (on 32-bit PHP).
+		 *
+		 * @param mixed $amount A decimal string, as WooCommerce keeps amounts, or a number.
+		 */
+		protected function parse_cents($amount): ?int
+		{
+			if (is_int($amount)) {
+				$amount = (string) $amount;
+			} elseif (is_float($amount)) {
+				$amount = $this->get_cents_text($amount);
+			}
+
+			if (!is_string($amount) || preg_match('/^([0-9]{1,13})(?:\.([0-9]{1,2}))?$/D', $amount, $parts) !== 1) {
+				return null;
+			}
+
+			// The cents as digits, compared with the largest int before they are one
+			$cents = ltrim($parts[1] . str_pad($parts[2] ?? '', 2, '0'), '0');
+			$cents = $cents === '' ? '0' : $cents;
+			$max = (string) $this->get_max_cents();
+
+			if (strlen($cents) > strlen($max) || (strlen($cents) === strlen($max) && strcmp($cents, $max) > 0)) {
+				return null;
+			}
+
+			return (int) $cents;
+		}
+
+		/**
+		 * A float's text where it is exactly an amount of no more than two decimals (25.5
+		 * is "25.5"); null where it is not (0.1 + 0.2, or 9.999), as rounding it would
+		 * make it another amount.
+		 */
+		protected function get_cents_text(float $amount): ?string
+		{
+			for ($decimals = 0; $decimals <= 2; $decimals++) {
+				$text = number_format($amount, $decimals, '.', '');
+
+				if ((float) $text === $amount) {
+					return $text;
+				}
+			}
+
+			return null;
+		}
+
+		/**
+		 * The most cents an amount may have: as many as this PHP's int holds.
+		 */
+		protected function get_max_cents(): int
+		{
+			return PHP_INT_MAX;
+		}
+
+		/**
+		 * Whether a money object reads as money: a value of whole cents and a currency.
+		 *
+		 * @param mixed $money
+		 */
+		protected function is_money($money): bool
+		{
+			return $this->get_money_cents($money) !== null && is_string($money['currency'] ?? null) && preg_match('/^[A-Z]{3}$/D', $money['currency']) === 1;
+		}
+
+		/**
+		 * A money object's value in cents; null where it has none that reads as money.
+		 *
+		 * @param mixed $money
+		 */
+		protected function get_money_cents($money): ?int
+		{
+			$value = is_array($money) ? ($money['value'] ?? null) : null;
+
+			return is_string($value) ? $this->parse_cents($value) : null;
+		}
+
+		/**
+		 * Cents as the merchant API v2 writes money: a decimal string with two decimals.
+		 */
+		protected function format_cents(int $cents): string
+		{
+			return sprintf('%d.%02d', intdiv($cents, 100), $cents % 100);
+		}
+
+		/**
+		 * Adds a note to the order once for each thing it tells of a payment: an event comes
+		 * at least once, and now and then more often. The things told are remembered per
+		 * payment, all of them, and only once the note is in, merged into the list as a
+		 * fresh read of the order has it, so another request's is kept.
+		 *
+		 * @return string NOTE_ADDED, NOTE_TOLD_BEFORE, or NOTE_FAILED (the note was not
+		 *                added, or the order could not be read fresh: tried again later).
+		 */
+		protected function add_order_note_once(WC_Order $order, string $payment_id, string $what, string $note): string
+		{
+			$key = $payment_id . ':' . $what;
+			$told = $this->get_notes_told((int) $order->get_id());
+
+			if ($told === null) {
+				return self::NOTE_FAILED;
+			}
+
+			if (in_array($key, $told, true)) {
+				return self::NOTE_TOLD_BEFORE;
+			}
+
+			if (!$order->add_order_note($note)) {
+				$this->log('The order\'s note could not be added', 'error', array(
+					'order_id' => $order->get_id(),
+					'note' => $what,
+				));
+
+				return self::NOTE_FAILED;
+			}
+
+			// Remembered on the list as it is now, which another request may have added to
+			$told = $this->get_notes_told((int) $order->get_id()) ?? $told;
+			$told[] = $key;
+			$order->update_meta_data('_paymenthood_noted', array_values(array_unique($told)));
+			$order->save_meta_data();
+
+			return self::NOTE_ADDED;
+		}
+
+		/**
+		 * The things told of the order's payments in its notes, as a fresh read of the order
+		 * has them; null where it could not be read fresh.
+		 *
+		 * @return string[]|null
+		 */
+		protected function get_notes_told(int $order_id): ?array
+		{
+			$order = $this->read_order_fresh($order_id);
+
+			if (!$order instanceof WC_Order) {
+				return null;
+			}
+
+			$told = $order->get_meta('_paymenthood_noted');
+
+			return is_array($told) ? array_values(array_filter($told, 'is_string')) : array();
+		}
+
+		/**
+		 * What a note added once makes of the order's change: the note added, done; told
+		 * before, nothing to do; not added, tried again.
+		 */
+		protected function get_note_outcome(string $noted): string
+		{
+			switch ($noted) {
+				case self::NOTE_ADDED:
+					return self::APPLIED;
+
+				case self::NOTE_TOLD_BEFORE:
+					return self::UNCHANGED;
+
+				default:
+					return self::RETRY;
+			}
+		}
+
+		/**
+		 * Whether the store holds a connection an earlier version made: a v1 token,
+		 * which PaymentHood's merchant API v2 does not take. The store counts as not
+		 * connected, and the settings ask the admin to connect again.
+		 */
+		protected function has_v1_connection(): bool
+		{
+			$settings = get_option('woocommerce_' . $this->id . '_settings', array());
+
+			foreach (array('sandbox', 'live') as $environment) {
+				$token = is_array($settings) ? (string) ($settings[$environment . '_token'] ?? '') : '';
+
+				if ($token !== '' && !PaymentHood_Payment_Service::is_v2_key($token)) {
+					return true;
+				}
+			}
+
+			return false;
 		}
 
 		public function render_admin_notices()
@@ -389,11 +905,11 @@ function paymenthood_init_gateway_class()
 						<p class="paymenthood-warning-notice__body">
 							<?php
 							echo wp_kses(
-								__( 'Your store is currently using a <strong>localhost callback URL</strong>. Payment webhooks cannot reach localhost from outside your machine. Use a public domain or a tunnel such as Cloudflare Tunnel or ngrok before accepting live payments.', 'paymenthood' ),
+								__( 'Your store is currently using a <strong>localhost callback URL</strong>. PaymentHood cannot reach localhost from outside your machine, so its events address cannot be registered and the checkout does not offer PaymentHood. Use a public domain or a tunnel such as Cloudflare Tunnel or ngrok.', 'paymenthood' ),
 								array( 'strong' => array() )
 							);
 							?>
-							<a href="https://github.com/paymenthood/paymenthood-docs/blob/main/CLOUDFLARE-TUNNEL-INSTRUCTIONS.md" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Learn how to set up a Cloudflare Tunnel →', 'paymenthood' ); ?></a>
+							<a href="https://www.paymenthood.com/docs/test-your-checkout/#local-store" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Learn how to set up a Cloudflare Tunnel →', 'paymenthood' ); ?></a>
 						</p>
 						<p class="paymenthood-warning-notice__meta">
 							<span class="paymenthood-warning-notice__meta-label"><?php esc_html_e( 'Current webhook URL', 'paymenthood' ); ?></span>
@@ -434,28 +950,140 @@ function paymenthood_init_gateway_class()
 				return false;
 			}
 
-			$missing = $this->get_missing_active_environment_settings();
+			$context = $this->get_checkout_context();
 
-			if (!empty($missing)) {
-				$this->log('PaymentHood is unavailable because checkout configuration is incomplete', 'warning', array(
-					'environment' => $this->get_active_environment_label(),
-					'missing' => $missing,
-				));
-
+			if ($context === null) {
 				return false;
 			}
 
-			return true;
+			$profiles = $this->get_currency_profiles($context['app'], $context['currency']);
+
+			return is_array($profiles) && $profiles !== array();
+		}
+
+		/**
+		 * The app a checkout pays through, and its currency. On its pay page, an order bound
+		 * to a payment is paid in that payment's app, whatever mode the store is in; any
+		 * other checkout makes its payment in the active app, in the store's currency. Null
+		 * where that app is not connected.
+		 *
+		 * @return array{app: array, currency: string}|null
+		 */
+		protected function get_checkout_context(): ?array
+		{
+			$order = $this->get_order_pay_page_order();
+
+			if ($order instanceof WC_Order && $this->get_order_binding($order)['payment_id'] !== '') {
+				$app = $this->get_order_app($order);
+
+				if ($app === null) {
+					$this->log('PaymentHood is unavailable for the order: the app of its payment is not connected', 'warning', array(
+						'order_id' => $order->get_id(),
+					));
+
+					return null;
+				}
+			} else {
+				$missing = $this->get_missing_active_environment_settings();
+
+				if (!empty($missing)) {
+					$this->log('PaymentHood is unavailable because checkout configuration is incomplete', 'warning', array(
+						'environment' => $this->get_active_environment_label(),
+						'missing' => $missing,
+					));
+
+					return null;
+				}
+
+				$app = $this->get_active_app();
+			}
+
+			if ($order instanceof WC_Order) {
+				$currency = (string) $order->get_currency();
+			} else {
+				$currency = function_exists('get_woocommerce_currency') ? (string) get_woocommerce_currency() : '';
+			}
+
+			return $app === null ? null : array('app' => $app, 'currency' => $currency);
+		}
+
+		/**
+		 * The app's gateways that take the currency, as the merchant API v2 lists them: each
+		 * one's provider type and method type. A list is kept 10 minutes; a lookup that
+		 * failed (no answer, a refusal, 429 among them, or an answer that is no list of
+		 * gateways) is kept one minute, and counts as none. A list is kept per key, so a new key
+		 * never reads the one before it's. The settings page reads it afresh ($fresh), and logs nothing.
+		 *
+		 * @return array<int, array{providerType: string, paymentMethodType: string}>|null Null for a failed lookup.
+		 */
+		protected function get_currency_profiles(array $app, string $currency, bool $fresh = false): ?array
+		{
+			if (preg_match('/^[A-Z]{3}$/D', $currency) !== 1) {
+				return null;
+			}
+
+			$cache_key = 'paymenthood_currency_profiles_' . md5($app['app_id'] . '|' . $app['shop_id'] . '|' . $currency . '|'
+				. hash('sha256', (string) $app['key']));
+			$cached = $fresh ? false : get_transient($cache_key);
+
+			if (is_array($cached) && array_key_exists('profiles', $cached)) {
+				return is_array($cached['profiles']) ? $cached['profiles'] : null;
+			}
+
+			$answer = $this->payment_service->list_payment_profiles($app['app_id'], $app['key'], $currency);
+			$profiles = null;
+
+			if (is_array($answer) && ($answer === array() || array_keys($answer) === range(0, count($answer) - 1))) {
+				$profiles = array();
+
+				foreach ($answer as $profile) {
+					// A gateway that does not read as one makes the list unreadable, never shorter
+					if (
+						!is_array($profile) || !is_string($profile['providerType'] ?? null) || trim($profile['providerType']) === ''
+						|| !in_array(gettype($profile['paymentMethodType'] ?? null), array('string', 'NULL'), true)
+					) {
+						$profiles = null;
+						break;
+					}
+
+					$profiles[] = array(
+						'providerType' => $profile['providerType'],
+						'paymentMethodType' => (string) ($profile['paymentMethodType'] ?? ''),
+					);
+				}
+			}
+
+			// The settings page's failed read keeps the checkout's list: a 429 there must not hide a working checkout
+			if (!$fresh || $profiles !== null) {
+				set_transient($cache_key, array('profiles' => $profiles), $profiles === null ? MINUTE_IN_SECONDS : 10 * MINUTE_IN_SECONDS);
+			}
+
+			if ($fresh) {
+				return $profiles;
+			}
+
+			if ($profiles === null) {
+				$this->log('PaymentHood is not offered: the app\'s gateways for the currency could not be read', 'warning', array(
+					'environment' => $app['environment'],
+					'currency' => $currency,
+				));
+			} elseif ($profiles === array()) {
+				$this->log('PaymentHood is not offered: no gateway of the app takes the currency', 'info', array(
+					'environment' => $app['environment'],
+					'currency' => $currency,
+				));
+			}
+
+			return $profiles;
 		}
 
 		public function needs_setup()
 		{
-			$settings = get_option('woocommerce_' . $this->id . '_settings', array());
-
-			return empty($settings['sandbox_app_id'])
-				|| empty($settings['sandbox_token'])
-				|| empty($settings['live_app_id'])
-				|| empty($settings['live_token']);
+			// Both apps with a merchant API v2 key and their events subscribed: a v1 token
+			// counts as none, and a subscription that failed asks for a connect again
+			return count(array_filter($this->get_connected_apps(), static function (array $app): bool {
+				return $app['subscribed'];
+			})) !== 2;
 		}
 
 		/**
@@ -502,16 +1130,9 @@ function paymenthood_init_gateway_class()
 			// starts in connect_start_handler(), when the admin presses the button.
 			$saved_settings = get_option('woocommerce_' . $this->id . '_settings', array());
 			$sandbox_app_id = $saved_settings['sandbox_app_id'] ?? '';
-			$sandbox_token = $saved_settings['sandbox_token'] ?? '';
 			$live_app_id = $saved_settings['live_app_id'] ?? '';
-			$live_token = $saved_settings['live_token'] ?? '';
 			$connected_project = $this->get_connected_project($saved_settings);
-
-			$setup_completed =
-				!(empty($sandbox_app_id)) &&
-				!(empty($sandbox_token)) &&
-				!(empty($live_app_id)) &&
-				!(empty($live_token));
+			$setup_completed = !$this->needs_setup();
 
 			$this->form_fields = array(
 				'general_section' => array(
@@ -542,6 +1163,7 @@ function paymenthood_init_gateway_class()
 					'title' => __( 'Account connection', 'paymenthood' ),
 					'type' => 'paymenthood_setup_status',
 					'setup_completed' => $setup_completed,
+					'needs_reconnect' => !$setup_completed && $this->has_v1_connection(),
 					'project_id' => $connected_project['id'],
 					'project_label' => $connected_project['label'],
 					'sandbox_app_id' => $sandbox_app_id,
@@ -557,10 +1179,6 @@ function paymenthood_init_gateway_class()
 				$this->form_fields['app_setup'] = array(
 					'title' => __( 'Gateway setup', 'paymenthood' ),
 					'type' => 'paymenthood_app_setup',
-					'sandbox_app_id' => $sandbox_app_id,
-					'sandbox_token' => $sandbox_token,
-					'live_app_id' => $live_app_id,
-					'live_token' => $live_token,
 				);
 
 				$this->form_fields['testmode'] = array(
@@ -580,6 +1198,7 @@ function paymenthood_init_gateway_class()
 			$defaults = array(
 				'title' => '',
 				'setup_completed' => false,
+				'needs_reconnect' => false,
 				'project_id' => '',
 				'project_label' => '',
 				'sandbox_app_id' => '',
@@ -588,6 +1207,7 @@ function paymenthood_init_gateway_class()
 			$data = wp_parse_args($data, $defaults);
 			$project_label = (string) $data['project_label'];
 			$project_id = (string) $data['project_id'];
+			$needs_reconnect = !$data['setup_completed'] && $data['needs_reconnect'];
 
 			// This row sits inside WooCommerce's own settings form, and a form cannot hold
 			// another. So the buttons below post the forms render_connect_forms() prints
@@ -613,7 +1233,9 @@ function paymenthood_init_gateway_class()
 							<div class="paymenthood-settings-card__compact-content">
 								<h2 class="paymenthood-settings-card__compact-title">
 									<?php
-									if (!$data['setup_completed']) {
+									if ($needs_reconnect) {
+										esc_html_e( 'Reconnect to PaymentHood', 'paymenthood' );
+									} elseif (!$data['setup_completed']) {
 										esc_html_e( 'PaymentHood checkout is currently hidden', 'paymenthood' );
 									} elseif ($project_label !== '') {
 										printf(
@@ -642,6 +1264,11 @@ function paymenthood_init_gateway_class()
 							<div class="paymenthood-settings-card__actions paymenthood-settings-card__actions--below-banner">
 								<button type="submit" form="paymenthood-connect-form" class="button button-secondary paymenthood-settings-card__button"><?php esc_html_e( 'Connect to another project', 'paymenthood' ); ?></button>
 								<button type="submit" form="paymenthood-disconnect-form" class="button button-secondary paymenthood-settings-card__button" onclick="return confirm('<?php echo esc_js( __( 'Disconnect this store from PaymentHood? It will take no PaymentHood payments until it is connected again.', 'paymenthood' ) ); ?>');"><?php esc_html_e( 'Disconnect', 'paymenthood' ); ?></button>
+							</div>
+						<?php elseif ($needs_reconnect) : ?>
+							<p class="paymenthood-settings-card__notice"><?php esc_html_e( 'This store was connected by an earlier version of the plugin, whose keys PaymentHood no longer takes. PaymentHood stays hidden at checkout until you connect the store again.', 'paymenthood' ); ?></p>
+							<div class="paymenthood-settings-card__actions paymenthood-settings-card__actions--below-banner">
+								<button type="submit" form="paymenthood-connect-form" class="button button-primary paymenthood-settings-card__button"><?php esc_html_e( 'Reconnect to PaymentHood', 'paymenthood' ); ?></button>
 							</div>
 						<?php else : ?>
 							<div class="paymenthood-settings-card__actions paymenthood-settings-card__actions--below-banner">
@@ -735,30 +1362,43 @@ function paymenthood_init_gateway_class()
 			$field_key = $this->get_field_key($key);
 			$defaults = array(
 				'title' => '',
-				'sandbox_app_id' => '',
-				'sandbox_token' => '',
-				'live_app_id' => '',
-				'live_token' => '',
 			);
 			$data = wp_parse_args($data, $defaults);
-
-			$sandbox_details = $this->app_service->get_app_details($data['sandbox_app_id'], $data['sandbox_token']);
-			$live_details = $this->app_service->get_app_details($data['live_app_id'], $data['live_token']);
-
+			$apps = $this->get_connected_apps();
 			$environments = array(
 				'sandbox' => array(
 					'label' => __( 'Sandbox', 'paymenthood' ),
-					'app_id' => $data['sandbox_app_id'],
-					'details' => $sandbox_details,
 					'css_mod' => 'sandbox',
 				),
 				'live' => array(
 					'label' => __( 'Live', 'paymenthood' ),
-					'app_id' => $data['live_app_id'],
-					'details' => $live_details,
 					'css_mod' => 'live',
 				),
 			);
+
+			// Each app as its own key reads it (merchant API v2), which tells the key still
+			// works. Its setup is complete once a gateway of it takes the store's currency, as
+			// the checkout asks (the merchant API's list): a new project's sandbox app has the
+			// Test Provider, which takes test payments. (The app's isSetupCompleted is the
+			// console's onboarding, a first payment captured too.)
+			$currency = strtoupper((string) get_woocommerce_currency());
+
+			foreach ($environments as $environment => $env) {
+				$app = $apps[$environment] ?? null;
+				$details = $app !== null ? $this->payment_service->get_app($app['app_id'], $app['key']) : array();
+				$read = $app !== null && is_array($details) && $details !== array();
+				// The list the checkout asks, checked as it checks it (null where it could not be read); a
+				// currency PaymentHood has no code for (a custom one, as USDT) no gateway takes, unasked
+				$profiles = !$read ? null
+					: (preg_match('/^[A-Z]{3}$/D', $currency) === 1 ? $this->get_currency_profiles($app, $currency, true) : array());
+				$environments[$environment]['app_id'] = $app !== null ? $app['app_id'] : '';
+				$environments[$environment]['connected'] = $app !== null;
+				$environments[$environment]['details'] = is_array($details) ? $details : array();
+				$environments[$environment]['has_gateway'] = is_array($profiles) && $profiles !== array();
+				// Read, and none takes the store's currency: the card names it, as the Joomla plugins'
+				// cards do; a list that could not be read leaves "Setup incomplete"
+				$environments[$environment]['no_gateway_for'] = $profiles === array() ? $currency : '';
+			}
 
 			ob_start();
 			?>
@@ -772,22 +1412,24 @@ function paymenthood_init_gateway_class()
 							<?php
 							$details = $env['details'];
 							$has_details = !empty($details);
-							$is_setup_completed = $has_details && !empty($details['isConnectFirstGateway']);
-							$friendly_name = $has_details ? ($details['friendlyName'] ?? $env['app_id']) : $env['app_id'];
+							$is_setup_completed = $has_details && $env['has_gateway'];
 							$status_mod = $is_setup_completed ? 'complete' : 'pending';
+							// The console's gateways page, where a first gateway is added too
+							$action_url = rtrim($this->paymenthood_panel_url, '/') . '/apps/' . rawurlencode($env['app_id']) . '/gateways';
 
 							if ($is_setup_completed) {
 								/* translators: %s: environment label (Sandbox or Live). */
 								$action_label = sprintf( __( 'Manage gateways in %s', 'paymenthood' ), $env['label'] );
-								$action_url = rtrim($this->paymenthood_panel_url, '/') . '/' . rawurlencode($env['app_id']) . '/gateways';
 								$action_class = 'button button-secondary';
 								$status_text = __( 'Setup complete', 'paymenthood' );
 							} else {
 								/* translators: %s: environment label (Sandbox or Live). */
-								$action_label = sprintf( __( 'PaymentHood Setup Complete — %s', 'paymenthood' ), $env['label'] );
-								$action_url = rtrim($this->paymenthood_panel_url, '/') . '/' . rawurlencode($env['app_id']);
+								$action_label = sprintf( __( 'Complete setup in %s', 'paymenthood' ), $env['label'] );
 								$action_class = 'button button-primary';
-								$status_text = __( 'Setup incomplete', 'paymenthood' );
+								$status_text = preg_match('/^[A-Z0-9]{2,10}$/D', (string) ($env['no_gateway_for'] ?? '')) === 1
+									/* translators: %s: the store's currency, as EUR. */
+									? sprintf( __( 'No gateway takes %s', 'paymenthood' ), $env['no_gateway_for'] )
+									: __( 'Setup incomplete', 'paymenthood' );
 							}
 							?>
 							<div class="paymenthood-env-card paymenthood-env-card--<?php echo esc_attr($env['css_mod']); ?> paymenthood-env-card--<?php echo esc_attr($status_mod); ?>">
@@ -808,6 +1450,10 @@ function paymenthood_init_gateway_class()
 								</div>
 								<div class="paymenthood-env-card__footer">
 									<a class="<?php echo esc_attr($action_class); ?> paymenthood-env-card__action" href="<?php echo esc_url($action_url); ?>" target="_blank" rel="noopener noreferrer"><?php echo wp_kses($action_label, array()); ?></a>
+								</div>
+								<?php elseif (!$env['connected']) : ?>
+								<div class="paymenthood-env-card__body paymenthood-env-card__error">
+									<?php esc_html_e( 'Not connected. Connect the store again.', 'paymenthood' ); ?>
 								</div>
 								<?php else : ?>
 								<div class="paymenthood-env-card__body paymenthood-env-card__error">
@@ -951,7 +1597,7 @@ function paymenthood_init_gateway_class()
 			$response = wp_remote_get(
 				$icon_url,
 				array(
-					'timeout' => 20,
+					'timeout' => PaymentHood_Payment_Service::TIMEOUT_SECONDS,
 					// The host allowlist is only applied to the URL above. Following a
 					// redirect would hand that check away to whoever answers the request,
 					// and would also make this a route into the merchant's private network.
@@ -1273,9 +1919,38 @@ function paymenthood_init_gateway_class()
 			exit;
 		}
 
+		/**
+		 * Whether the checkout pays in sandbox: on an order's pay page, as that order's
+		 * payment does; a new order, as the store's mode makes it. The classic checkout and
+		 * the Blocks one both ask this.
+		 */
+		public function is_sandbox_checkout(): bool
+		{
+			$order = $this->get_order_pay_page_order();
+
+			return $order instanceof WC_Order ? $this->is_sandbox_order($order) : $this->testmode;
+		}
+
+		/**
+		 * Whether an order is paid in sandbox: by the app its payment is bound to, or, for
+		 * an order with no payment yet, by the store's mode, which its payment will take.
+		 */
+		public function is_sandbox_order(WC_Order $order): bool
+		{
+			$binding = $this->get_order_binding($order);
+
+			if ($binding['payment_id'] === '') {
+				return $this->testmode;
+			}
+
+			$settings = get_option('woocommerce_' . $this->id . '_settings', array());
+
+			return is_array($settings) && $binding['app_id'] === (string) ($settings['sandbox_app_id'] ?? '');
+		}
+
 		public function add_sandbox_badge_to_title($title, $gateway_id)
 		{
-			if ($gateway_id !== $this->id) {
+			if ($gateway_id !== $this->id || !$this->is_sandbox_checkout()) {
 				return $title;
 			}
 
@@ -1290,15 +1965,15 @@ function paymenthood_init_gateway_class()
 
 		public function add_sandbox_badge_to_order_payment_title($title, $order)
 		{
+			if (!$order instanceof WC_Order || $order->get_payment_method() !== $this->id) {
+				return $title;
+			}
+
 			// Strip any HTML that may have been previously stored in the order record
 			// (caused by the gateway title filter firing during order creation).
 			$clean_title = wp_strip_all_tags($title);
 
-			if (is_admin()) {
-				return $clean_title;
-			}
-
-			if (!$order instanceof WC_Order || $order->get_payment_method() !== $this->id) {
+			if (is_admin() || !$this->is_sandbox_order($order)) {
 				return $clean_title;
 			}
 
@@ -1354,25 +2029,46 @@ function paymenthood_init_gateway_class()
 			<?php
 		}
 
+		/**
+		 * The gateways the checkout shows: those of the merchant API v2's list for the
+		 * checkout's app and currency, matched by provider type, with the icons the console's
+		 * list gives them. The card chip shows where a card gateway takes the currency.
+		 */
 		public function get_supported_checkout_methods_for_display()
 		{
-			$methods = $this->app_service->get_payment_profiles_checkout_methods(
-				$this->app_id,
-				$this->token
-			);
+			$context = $this->get_checkout_context();
+			$profiles = $context !== null ? $this->get_currency_profiles($context['app'], $context['currency']) : null;
 
-			foreach ($methods as &$method) {
+			if (!is_array($profiles) || $profiles === array()) {
+				return array();
+			}
+
+			$provider_types = array_map('strtolower', array_column($profiles, 'providerType'));
+			$has_card = in_array('creditcard', array_map('strtolower', array_column($profiles, 'paymentMethodType')), true);
+			$methods = array();
+
+			foreach ($this->app_service->get_payment_profiles_checkout_methods($context['app']['app_id']) as $method) {
 				if (($method['type'] ?? '') === 'credit_card') {
+					if ($has_card) {
+						$methods[] = $method;
+					}
+
 					continue;
 				}
+
+				if (!in_array(strtolower((string) ($method['label'] ?? '')), $provider_types, true)) {
+					continue;
+				}
+
 				if (!empty($method['icon_light'])) {
 					$method['icon_light'] = $this->get_provider_icon_proxy_url($method['icon_light']);
 				}
 				if (!empty($method['icon_dark'])) {
 					$method['icon_dark'] = $this->get_provider_icon_proxy_url($method['icon_dark']);
 				}
+
+				$methods[] = $method;
 			}
-			unset($method);
 
 			return $methods;
 		}
@@ -1381,6 +2077,7 @@ function paymenthood_init_gateway_class()
 		{
 			$providers = $this->app_service->get_all_providers(false);
 			$display_methods = array();
+			$shown_logos = array();
 
 			foreach ($providers as $provider) {
 				$title = isset($provider['title']) ? (string) $provider['title'] : '';
@@ -1390,6 +2087,13 @@ function paymenthood_init_gateway_class()
 				if ($title === '' || ($icon_light === '' && $icon_dark === '')) {
 					continue;
 				}
+
+				// One logo per brand: a type whose logo another type showed is left out (Tap's two types share one).
+				$logo = $icon_light !== '' ? $icon_light : $icon_dark;
+				if (isset($shown_logos[$logo])) {
+					continue;
+				}
+				$shown_logos[$logo] = true;
 
 				if ($icon_light !== '') {
 					$icon_light = $this->get_provider_icon_proxy_url($icon_light);
@@ -1661,21 +2365,14 @@ function paymenthood_init_gateway_class()
 			return $screen->id === 'shop_order';
 		}
 
+		/**
+		 * The store's address as the site configures it: WordPress's home, or the address a
+		 * site sets for PaymentHood to reach it at (a tunnel to a store on localhost, say).
+		 * Never a request's own Host or X-Forwarded-Host, which are whatever their sender
+		 * wrote: this is where PaymentHood sends the store's events, with their token.
+		 */
 		protected function get_public_base_url(): string
 		{
-			$request_host = $this->get_request_public_host();
-			$forwarded_proto = $this->get_forwarded_server_value('HTTP_X_FORWARDED_PROTO');
-			$is_https = (
-				(!empty($_SERVER['HTTPS']) && sanitize_key(wp_unslash($_SERVER['HTTPS'])) !== 'off')
-				|| $forwarded_proto === 'https'
-			);
-			$home_path = (string) wp_parse_url(home_url('/'), PHP_URL_PATH);
-			$home_path = $home_path !== '' ? '/' . trim($home_path, '/') : '';
-
-			if ($request_host !== '' && !in_array($request_host, array('localhost', '127.0.0.1', '::1'), true)) {
-				return ($is_https ? 'https://' : 'http://') . $request_host . $home_path;
-			}
-
 			$override = defined('PAYMENTHOOD_PUBLIC_BASE_URL') ? (string) PAYMENTHOOD_PUBLIC_BASE_URL : '';
 
 			$override = trim((string) apply_filters('paymenthood_public_base_url', $override));
@@ -1685,43 +2382,6 @@ function paymenthood_init_gateway_class()
 			}
 
 			return untrailingslashit(home_url('/'));
-		}
-
-		protected function get_request_public_host(): string
-		{
-			$forwarded_host = $this->get_forwarded_server_value('HTTP_X_FORWARDED_HOST');
-
-			if ($forwarded_host !== '') {
-				return $forwarded_host;
-			}
-
-			$original_host = $this->get_forwarded_server_value('HTTP_X_ORIGINAL_HOST');
-
-			if ($original_host !== '') {
-				return $original_host;
-			}
-
-			$host = isset($_SERVER['HTTP_HOST']) ? strtolower(sanitize_text_field(wp_unslash($_SERVER['HTTP_HOST']))) : '';
-
-			return $host !== '' ? preg_replace('/:\\d+$/', '', $host) : '';
-		}
-
-		protected function get_forwarded_server_value(string $key): string
-		{
-			if (!isset($_SERVER[$key])) {
-				return '';
-			}
-
-			$value = strtolower(sanitize_text_field(wp_unslash($_SERVER[$key])));
-
-			if ($value === '') {
-				return '';
-			}
-
-			$parts = array_filter(array_map('trim', explode(',', $value)));
-			$value = $parts !== array() ? (string) end($parts) : $value;
-
-			return preg_replace('/:\\d+$/', '', $value);
 		}
 
 		protected function build_public_wc_api_url(string $endpoint): string
@@ -1789,39 +2449,69 @@ function paymenthood_init_gateway_class()
 				return $needs_payment;
 			}
 
-			$payment_state = (string) ($payment_details['paymentState'] ?? '');
+			$payment_status = (string) ($payment_details['status'] ?? '');
 
-			if (!$this->is_terminal_paymenthood_payment_state($payment_state)) {
+			if (!$this->is_terminal_paymenthood_payment_state($payment_status)) {
 				return $needs_payment;
 			}
 
 			$this->log('PaymentHood order payment blocked because payment state is terminal', 'info', array(
 				'order_id' => $order->get_id(),
-				'payment_state' => $payment_state,
+				'payment_status' => $payment_status,
 			));
 
 			return false;
 		}
 
+		/**
+		 * The order's own payment, the one it is bound to, read from its app, under the
+		 * order's reference.
+		 *
+		 * @return array|WP_Error The payment, or an empty array where there is none to read
+		 *                        (no binding, an app the store is not connected to, or an
+		 *                        answer that is not that payment of this order).
+		 */
 		protected function get_paymenthood_payment_details_for_order($order)
 		{
 			if (!$this->is_paymenthood_order($order)) {
 				return array();
 			}
 
-			return $this->payment_service->get_payment_by_reference_id($this->app_id, $this->token, $order->get_id());
+			$app = $this->get_order_app($order);
+
+			if ($app === null) {
+				return array();
+			}
+
+			$payment_id = $this->get_order_binding($order)['payment_id'];
+			$payment = $this->payment_service->get_payment($app['app_id'], $app['key'], $payment_id);
+
+			if (is_wp_error($payment)) {
+				return $payment;
+			}
+
+			return $this->is_usable_payment($payment, $payment_id) && $payment['referenceId'] === (string) $order->get_id() ? $payment : array();
 		}
 
-		protected function is_terminal_paymenthood_payment_state(string $payment_state): bool
+		/**
+		 * Whether the payer has paid and the payment awaits its confirmation: authorized,
+		 * as a provider that holds it for its own review has it, or captured and held for
+		 * PaymentHood's review.
+		 */
+		protected function is_awaiting_confirmation(array $payment): bool
 		{
-			$normalized_state = strtolower(trim($payment_state));
-
-			return in_array($normalized_state, array('capture', 'captured', 'failed', 'refunded', 'disputed'), true);
+			return ($payment['status'] ?? '') === 'authorized'
+				|| (($payment['status'] ?? '') === 'captured' && ($payment['review']['status'] ?? '') === 'held');
 		}
 
-		protected function is_processing_paymenthood_payment_state(string $payment_state): bool
+		protected function is_terminal_paymenthood_payment_state(string $payment_status): bool
 		{
-			return $payment_state !== '' && !$this->is_terminal_paymenthood_payment_state($payment_state);
+			return in_array($payment_status, self::TERMINAL_PAYMENT_STATUSES, true);
+		}
+
+		protected function is_processing_paymenthood_payment_state(string $payment_status): bool
+		{
+			return in_array($payment_status, self::OPEN_PAYMENT_STATUSES, true);
 		}
 
 		public function render_paymenthood_order_payment_box($order): void
@@ -1843,23 +2533,26 @@ function paymenthood_init_gateway_class()
 				return;
 			}
 
-			$payment_state = (string) ($payment_details['paymentState'] ?? '');
+			$app = $this->get_order_app($order);
+			$redirect_url = '';
 
-			if (!$this->is_processing_paymenthood_payment_state($payment_state)) {
-				return;
+			// A link to pay only while the order still awaits this payment, of its amount and currency
+			if (
+				$app !== null && $this->is_processing_paymenthood_payment_state($payment_details['status'])
+				&& in_array($order->get_status(), array('pending', 'on-hold'), true) && $this->is_payment_of_order($payment_details, $order)
+			) {
+				$redirect_url = $this->get_checkout_url($order, $app, $payment_details);
 			}
 
-			$redirect_url = (string) ($payment_details['redirectUrl'] ?? '');
+			// Paid, and PaymentHood or its provider confirms it: the payer is told so, with no
+			// way to pay again
+			$is_awaiting = $this->is_awaiting_confirmation($payment_details);
 
-			if ($redirect_url === '') {
-				$redirect_url = (string) $order->get_meta('_payment_service_redirect_url');
-			}
-
-			if ($redirect_url === '') {
+			if ($redirect_url === '' && !$is_awaiting) {
 				return;
 			}
 			?>
-			<section class="ph-pending-card" aria-label="<?php esc_attr_e( 'Complete your PaymentHood payment', 'paymenthood' ); ?>">
+			<section class="ph-pending-card" aria-label="<?php echo esc_attr($is_awaiting ? __( 'Your PaymentHood payment awaits confirmation', 'paymenthood' ) : __( 'Complete your PaymentHood payment', 'paymenthood' )); ?>">
 				<div class="ph-pending-card__header">
 					<div class="ph-pending-card__brand">
 						<span class="ph-pending-card__brand-dot" aria-hidden="true"></span>
@@ -1867,7 +2560,7 @@ function paymenthood_init_gateway_class()
 					</div>
 					<span class="ph-pending-card__badge">
 						<span class="ph-pending-card__badge-dot" aria-hidden="true"></span>
-						<?php esc_html_e( 'Awaiting payment', 'paymenthood' ); ?>
+						<?php $is_awaiting ? esc_html_e( 'Awaiting confirmation', 'paymenthood' ) : esc_html_e( 'Awaiting payment', 'paymenthood' ); ?>
 					</span>
 				</div>
 				<div class="ph-pending-card__body">
@@ -1875,82 +2568,26 @@ function paymenthood_init_gateway_class()
 						<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
 					</div>
 					<div class="ph-pending-card__copy">
-						<h2 class="ph-pending-card__title"><?php esc_html_e( 'Your payment is pending', 'paymenthood' ); ?></h2>
-						<p class="ph-pending-card__desc"><?php esc_html_e( 'Your order is reserved and waiting for payment confirmation. Return to PaymentHood to securely complete this payment.', 'paymenthood' ); ?></p>
+						<?php if ($is_awaiting) : ?>
+							<h2 class="ph-pending-card__title"><?php esc_html_e( 'Payment received, awaiting confirmation', 'paymenthood' ); ?></h2>
+							<p class="ph-pending-card__desc"><?php esc_html_e( 'PaymentHood has your payment and is confirming it. Your order goes ahead once it is confirmed: there is nothing more to pay.', 'paymenthood' ); ?></p>
+						<?php else : ?>
+							<h2 class="ph-pending-card__title"><?php esc_html_e( 'Your payment is pending', 'paymenthood' ); ?></h2>
+							<p class="ph-pending-card__desc"><?php esc_html_e( 'Your order is reserved and waiting for payment confirmation. Return to PaymentHood to securely complete this payment.', 'paymenthood' ); ?></p>
+						<?php endif; ?>
 					</div>
 				</div>
-				<div class="ph-pending-card__footer">
-					<a class="ph-pending-card__cta" href="<?php echo esc_url($redirect_url); ?>">
-						<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-						<?php esc_html_e( 'Continue to secure payment', 'paymenthood' ); ?>
-						<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
-					</a>
-				</div>
+				<?php if ($redirect_url !== '') : ?>
+					<div class="ph-pending-card__footer">
+						<a class="ph-pending-card__cta" href="<?php echo esc_url($redirect_url); ?>">
+							<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+							<?php esc_html_e( 'Continue to secure payment', 'paymenthood' ); ?>
+							<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+						</a>
+					</div>
+				<?php endif; ?>
 			</section>
 			<?php
-		}
-
-		public function render_manual_refund_admin_notice(): void
-		{
-			// Detect current order — supports both classic posts editor and HPOS
-			$order_id = 0;
-			if (isset($_GET['post']) && 'shop_order' === get_post_type((int) $_GET['post'])) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only order detection to display a contextual admin notice; no data is saved.
-				$order_id = (int) $_GET['post']; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-			} elseif (
-				isset($_GET['id'], $_GET['page']) // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-				&& 'wc-orders' === sanitize_key($_GET['page']) // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-			) {
-				$order_id = (int) $_GET['id']; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-			}
-
-			if (!$order_id) {
-				return;
-			}
-
-			$order = wc_get_order($order_id);
-			if (!$order || !$this->is_paymenthood_order($order)) {
-				return;
-			}
-
-			// Blue info box: automatic refund is supported by the provider.
-			if (
-				$order->get_meta('_paymenthood_can_refund') === '1'
-				&& !in_array($order->get_status(), ['refunded', 'cancelled', 'failed'], true)
-			) {
-				$provider_name  = $order->get_meta('_paymenthood_provider_name');
-				$provider_label = !empty($provider_name) ? $provider_name : __( 'the payment provider', 'paymenthood' );
-				?>
-				<div class="notice notice-info" style="background-color:#e8f4fd;border-left-color:#2196f3;border-left-width:4px;">
-					<p>
-						<strong>&#8505; <?php esc_html_e( 'PaymentHood — Automatic refund supported', 'paymenthood' ); ?></strong><br>
-						<?php
-						printf(
-							/* translators: %s: payment provider name, wrapped in <strong> tags. */
-							esc_html__( 'This payment supports automatic refunds via %s. If you process a refund, the funds will be returned to the customer’s original payment method or bank account automatically.', 'paymenthood' ),
-							'<strong>' . esc_html( $provider_label ) . '</strong>'
-						);
-						?>
-					</p>
-				</div>
-				<?php
-			}
-
-			// Yellow warning box: provider does not support automatic refunds — manual action needed.
-			if ($order->get_meta('_paymenthood_manual_refund_required') === '1') {
-				?>
-				<div class="notice notice-warning" style="background-color:#fff8e1;border-left-color:#f0ad4e;border-left-width:4px;">
-					<p>
-						<strong>&#9888; <?php esc_html_e( 'PaymentHood — Manual refund required', 'paymenthood' ); ?></strong><br>
-						<?php
-						echo wp_kses(
-							__( 'This payment provider does not support automatic refunds. The order has been marked as refunded in PaymentHood, but <strong>no money has been returned to the customer automatically</strong>. Please manually transfer the refund amount to the customer’s bank account or original payment method.', 'paymenthood' ),
-							array( 'strong' => array() )
-						);
-						?>
-					</p>
-				</div>
-				<?php
-			}
 		}
 
 		public function render_admin_order_payment_id($order): void
@@ -1959,16 +2596,19 @@ function paymenthood_init_gateway_class()
 				return;
 			}
 
-			$payment_id = $order->get_meta('_payment_service_payment_id');
+			$payment_id = (string) $order->get_meta('_payment_service_payment_id');
 
-			if (empty($payment_id)) {
+			if ($payment_id === '') {
 				return;
 			}
 
-			$detail_url  = rtrim($this->paymenthood_panel_url, '/') . '/'
-				. rawurlencode($this->app_id)
-				. '/payments/detail?appId=' . rawurlencode($this->app_id)
-				. '&paymentId=' . rawurlencode($payment_id);
+			// The console opens a payment by the merchant API v2's id, in the app the order's
+			// payment was made in.
+			$app_id      = (string) $order->get_meta('_paymenthood_app_id');
+			$detail_url  = $app_id !== ''
+				? rtrim($this->paymenthood_panel_url, '/') . '/apps/' . rawurlencode($app_id) . '/payments/' . rawurlencode($payment_id)
+				: '';
+			$gateway     = (string) $order->get_meta('_paymenthood_provider_name');
 			$logo_url    = $this->get_white_logo_url();
 			?>
 			<div class="paymenthood-order-card">
@@ -1987,34 +2627,24 @@ function paymenthood_init_gateway_class()
 					<div class="paymenthood-order-card__id-row">
 						<span class="paymenthood-order-card__id"><?php echo esc_html($payment_id); ?></span>
 					</div>
-					<a href="<?php echo esc_url($detail_url); ?>"
-					   class="paymenthood-order-card__cta"
-					   target="_blank"
-					   rel="noopener noreferrer">
-						<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-						<?php esc_html_e( 'View in PaymentHood Console', 'paymenthood' ); ?>
-					</a>
+					<?php if ($gateway !== '') : ?>
+						<span class="paymenthood-order-card__label"><?php esc_html_e( 'Gateway', 'paymenthood' ); ?></span>
+						<div class="paymenthood-order-card__id-row">
+							<span class="paymenthood-order-card__id"><?php echo esc_html($gateway); ?></span>
+						</div>
+					<?php endif; ?>
+					<?php if ($detail_url !== '') : ?>
+						<a href="<?php echo esc_url($detail_url); ?>"
+						   class="paymenthood-order-card__cta"
+						   target="_blank"
+						   rel="noopener noreferrer">
+							<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+							<?php esc_html_e( 'View in PaymentHood Console', 'paymenthood' ); ?>
+						</a>
+					<?php endif; ?>
 				</div>
 			</div>
 			<?php
-		}
-
-		protected function extract_provider_name(array $data): string
-		{
-			foreach (['providerName', 'paymentMethod', 'providerTitle'] as $field) {
-				if (isset($data[$field]) && is_string($data[$field]) && $data[$field] !== '') {
-					return $data[$field];
-				}
-			}
-			if (isset($data['provider'])) {
-				if (is_string($data['provider']) && $data['provider'] !== '') {
-					return $data['provider'];
-				}
-				if (is_array($data['provider']) && isset($data['provider']['name']) && $data['provider']['name'] !== '') {
-					return (string) $data['provider']['name'];
-				}
-			}
-			return '';
 		}
 
 		protected function is_local_callback_base_url(): bool
@@ -2257,9 +2887,24 @@ function paymenthood_init_gateway_class()
 				exit;
 			}
 
+			// apiVersion=2: the console makes a code for keys of the merchant API v2, the
+			// one this version calls; the exchange asks for the same.
 			$connect_url = rtrim($this->paymenthood_panel_url, '/')
 				. '/connect?returnUrl=' . rawurlencode($return_url)
-				. '&codeChallenge=' . rawurlencode($code_challenge);
+				. '&codeChallenge=' . rawurlencode($code_challenge)
+				. '&apiVersion=2';
+
+			// The store's currency: where no gateway of the project's sandbox app takes it, the connect
+			// adds the Test provider in it, so a test order works at once in any currency, as in USD.
+			// A read that fails (a filter that throws) sends none: the connect goes on.
+			try {
+				$currency = function_exists('get_woocommerce_currency') ? strtoupper((string) get_woocommerce_currency()) : '';
+			} catch (\Throwable $e) {
+				$currency = '';
+			}
+			if (preg_match('/^[A-Z]{3}$/D', $currency) === 1) {
+				$connect_url .= '&currency=' . $currency;
+			}
 
 			// The browser goes to PaymentHood's console and nowhere else.
 			if (
@@ -2455,8 +3100,8 @@ function paymenthood_init_gateway_class()
 				exit;
 			}
 
-			// The project, both apps with their keys and signing secrets, and the webhook
-			// tokens go in together, in one write, in place of everything of the
+			// The project, both apps with their keys, shops and signing secrets, and the
+			// webhook tokens go in together, in one write, in place of everything of the
 			// connection before. Nothing was written before this line.
 			$settings = array_merge(
 				array_diff_key($settings, array_flip(self::CONNECTION_SETTING_KEYS)),
@@ -2488,29 +3133,62 @@ function paymenthood_init_gateway_class()
 			));
 			$this->flush_checkout_methods_cache($previous_sandbox_app_id, $previous_live_app_id);
 
-			// Set payment webhook in payment service
+			// Each app's shop posts its events to the store's webhook address, with that
+			// app's webhook token as their Bearer token.
 			$webhook_url = $this->build_public_wc_api_url('payment_webhook');
 			$this->maybe_log_local_callback_url($webhook_url, 'setup_webhook');
 
+			// Both are tried, whatever the first one's answer: one app's events then still come
+			$unsubscribed = array();
+			$subscribed = array();
+
 			foreach (array('sandbox', 'live') as $environment) {
-				$webhook_result = $this->app_service->set_payment_webhook(
-					$webhook_url,
-					$connection[$environment . '_webhook_token'],
+				$webhook_result = $this->app_service->set_event_subscription(
 					$connection[$environment . '_app_id'],
-					$connection[$environment . '_token']
+					$connection[$environment . '_shop_id'],
+					$connection[$environment . '_token'],
+					$webhook_url,
+					$connection[$environment . '_webhook_token']
 				);
 
 				if (is_wp_error($webhook_result)) {
+					$unsubscribed[] = $environment === 'live' ? __( 'Live', 'paymenthood' ) : __( 'Sandbox', 'paymenthood' );
+				} else {
+					$subscribed[$environment . '_subscribed'] = 'yes';
+				}
+			}
+
+			// An app takes new payments once its events come: one whose subscription failed
+			// waits for a connect again. A write that did not go through is said, never taken
+			// for a connect done.
+			if ($subscribed !== array()) {
+				$stored = get_option($option_key, array());
+				update_option($option_key, array_merge(is_array($stored) ? $stored : array(), $subscribed));
+
+				if (!$this->is_connection_stored($option_key, $subscribed)) {
+					$this->log('Connect not completed: the apps\' subscriptions could not be saved', 'error', array(
+						'user_id' => $user_id,
+						'project_id' => $connection['project_id'],
+					));
+
 					$this->paymenthood_render_admin_error_page(
-						'connect_webhook_not_registered',
-						sprintf(
-							/* translators: %s: environment label (Sandbox or Live). */
-							__( 'The store is connected to the project, but PaymentHood could not save the store’s webhook address for the %s app, so order statuses will not update by themselves. Connect to the same project again to retry.', 'paymenthood' ),
-							$environment === 'live' ? __( 'Live', 'paymenthood' ) : __( 'Sandbox', 'paymenthood' )
-						)
+						'connect_not_saved',
+						__( 'The store could not save the connection. Please try again.', 'paymenthood' )
 					);
 					exit;
 				}
+			}
+
+			if ($unsubscribed !== array()) {
+				$this->paymenthood_render_admin_error_page(
+					'connect_webhook_not_registered',
+					sprintf(
+						/* translators: %s: the apps' environment labels (Sandbox, Live, or both). */
+						__( 'The store is connected to the project, but PaymentHood could not save the store’s webhook address for these apps: %s. The store takes no new checkout through them, as their orders would not update by themselves. Connect to the same project again to retry.', 'paymenthood' ),
+						implode(', ', $unsubscribed)
+					)
+				);
+				exit;
 			}
 
 			$redirect_url = add_query_arg(
@@ -2528,9 +3206,9 @@ function paymenthood_init_gateway_class()
 		}
 
 		/**
-		 * Disconnects the store: removes the project, both apps' ids and keys, their
-		 * webhook signing secrets and the webhook tokens made for them. The store then
-		 * takes no PaymentHood payments until it is connected again.
+		 * Disconnects the store: removes the project, both apps' ids, keys and shops,
+		 * their webhook signing secrets and the webhook tokens made for them. The store
+		 * then takes no PaymentHood payments until it is connected again.
 		 */
 		public function disconnect_handler()
 		{
@@ -2549,6 +3227,19 @@ function paymenthood_init_gateway_class()
 			$sandbox_app_id = (string) ($settings['sandbox_app_id'] ?? '');
 			$live_app_id = (string) ($settings['live_app_id'] ?? '');
 			$remaining_settings = array_diff_key($settings, $connection_keys);
+
+			// Each shop's events end first, while the store still holds its key: none goes on
+			// to an address that would refuse it. Best effort: a refusal is logged, and the
+			// store is disconnected all the same.
+			foreach (array('sandbox', 'live') as $environment) {
+				$app_id = (string) ($settings[$environment . '_app_id'] ?? '');
+				$shop_id = (string) ($settings[$environment . '_shop_id'] ?? '');
+				$key = (string) ($settings[$environment . '_token'] ?? '');
+
+				if ($app_id !== '' && $shop_id !== '' && PaymentHood_Payment_Service::is_v2_key($key)) {
+					$this->app_service->end_event_subscription($app_id, $shop_id, $key);
+				}
+			}
 
 			if ($remaining_settings !== $settings) {
 				update_option($option_key, $remaining_settings);
@@ -2600,186 +3291,530 @@ function paymenthood_init_gateway_class()
 			return true;
 		}
 
-		// Method that processes the payment
+		/**
+		 * Starts the order's payment and sends the payer to PaymentHood's checkout.
+		 *
+		 * An order has one payment, for good: the first try makes it, with the order's id as
+		 * its reference, and binds the order to it (its app, its shop and its id, saved
+		 * together). Every later try goes on with that payment, in its own app, whatever
+		 * mode the store is in, and never makes another.
+		 */
 		function process_payment($order_id)
 		{
 			$order = wc_get_order($order_id);
 
-			$payment_id = $order->get_meta('_payment_service_payment_id');
-			$redirect_url = $order->get_meta('_payment_service_redirect_url');
-
-			if ($payment_id && $redirect_url) {
-				$payment_details  = $this->get_paymenthood_payment_details_for_order($order);
-				$payment_state    = !is_wp_error($payment_details) ? (string) ($payment_details['paymentState'] ?? '') : '';
-				$fresh_redirect   = !is_wp_error($payment_details) ? (string) ($payment_details['redirectUrl'] ?? '') : '';
-
-				if ($payment_state !== '' && $this->is_terminal_paymenthood_payment_state($payment_state)) {
-					// Payment is in a terminal state – do not allow the customer to retry.
-					return [
-						'result'   => 'failure',
-						'redirect' => $order->get_view_order_url(),
-					];
-				}
-
-				if ($payment_state !== '' && $this->is_processing_paymenthood_payment_state($payment_state) && $fresh_redirect !== '') {
-					// Payment is still in-progress – redirect back to PaymentHood using the fresh URL.
-					return [
-						'result'   => 'success',
-						'redirect' => $fresh_redirect,
-					];
-				}
-
-				// API unavailable – fall back to the stored values.
-				$this->update_order_status($order_id);
-				if ($order->get_status() === 'failed') {
-					return [
-						'result'   => 'failure',
-						'redirect' => $order->get_view_order_url(),
-					];
-				}
-
-				return [
-					'result'   => 'success',
-					'redirect' => $redirect_url,
-				];
+			if (!$order instanceof WC_Order) {
+				return $this->get_checkout_failure('');
 			}
 
-			$customer_id = $order->get_customer_id();
-			$return_url = $this->get_return_url($order);
-			$webhook_url = $this->build_public_wc_api_url('payment_webhook');
-			$this->maybe_log_local_callback_url($webhook_url, 'payment_webhook');
+			$order_id = (int) $order->get_id();
+
+			// PaymentHood takes whole cents: a total of more decimals is refused, never rounded
+			if ($this->parse_cents($order->get_total()) === null) {
+				$this->log('Payment not started: the order\'s total is not an amount of whole cents', 'error', array('order_id' => $order_id));
+
+				return $this->get_checkout_failure('');
+			}
+
+			$payment_id = $this->get_order_binding($order)['payment_id'];
+
+			if ($payment_id !== '') {
+				$app = $this->get_order_app($order);
+
+				if ($app === null) {
+					$this->log('Payment not continued: the order\'s payment is of an app or a shop the store holds no key of', 'error', array(
+						'order_id' => $order_id,
+						'payment_id' => $payment_id,
+					));
+
+					return $this->get_checkout_failure('');
+				}
+
+				$payment = $this->payment_service->get_payment($app['app_id'], $app['key'], $payment_id);
+
+				if (!$this->is_usable_payment($payment, $payment_id)) {
+					return $this->get_checkout_failure($this->get_failure_kind($payment));
+				}
+
+				if ($payment['referenceId'] !== (string) $order_id) {
+					$this->log('Payment not continued: the order\'s payment names another order', 'error', array('order_id' => $order_id));
+
+					return $this->get_checkout_failure('');
+				}
+
+				return $this->continue_payment($order_id, $app, $payment);
+			}
+
+			$app = $this->get_active_app();
+
+			if ($app === null) {
+				return $this->get_checkout_failure('');
+			}
 
 			$this->log('Starting payment process. order_id: ' . $order_id, 'info');
 
-			// Generate request body
-			$items = [];
-			$has_subscription = false;
+			$created = $this->payment_service->create_payment($app['app_id'], $app['key'], $this->build_payment_request($order));
 
-			foreach ($order->get_items() as $item) {
-				/** @var WC_Order_Item_Product $item */
-				$product = $item->get_product();
-
-				if ($product && !$has_subscription) {
-					$product_type = $product->get_type();
-					if (
-						in_array($product_type, ['subscription', 'variable-subscription', 'subscription_variation'], true)
-						|| (class_exists('WC_Subscriptions_Product') && WC_Subscriptions_Product::is_subscription($product))
-					) {
-						$has_subscription = true;
-					}
-				}
-
-				$items[] = [
-					'name' => $item->get_name(),
-					'description' => $product ? $product->get_short_description() : '',
-					'amount' => (float) $order->get_item_total($item, false),
-					'quantity' => (int) $item->get_quantity(),
-					'tax' => (float) $order->get_item_tax($item),
-					'sku' => $product ? $product->get_sku() : '',
-					'category' => $product && $product->is_virtual()
-						? 'DigitalGoods'
-						: 'PhysicalGoods',
-				];
+			// The order's reference names a payment made with other input (the order changed
+			// since, say). It is the order's payment only where it is of the order's amount
+			// and currency.
+			if (is_wp_error($created) && $this->get_problem($created)['code'] === 'referenceConflict') {
+				$created = $this->find_order_payment($order, $app);
 			}
 
-			$body = array(
-				'referenceId' => "$order_id",
-				'amount' => $order->get_total(),
-				'currency' => $order->get_currency(),
-				'autoCapture' => true,
-				'showPayRecurringInCheckout' => $has_subscription,
-				'webhookUrl' => $webhook_url,
-				'returnUrl' => $return_url,
-				'customerOrder' => [
-					'customer' => [
-						'customerId' => $customer_id > 0 ? "$customer_id" : wp_generate_uuid4(),
-						'accountCreatedTime' => $order->get_date_created()
-							? $order->get_date_created()->date('c')
-							: null,
-						'firstName' => $order->get_billing_first_name(),
-						'lastName' => $order->get_billing_last_name(),
-						'email' => $order->get_billing_email(),
-						'phoneNumber' => $order->get_billing_phone(),
-						'mobileNumber' => $order->get_billing_phone(),
-						'address' => [
-							'streetAddressLine1' => $order->get_billing_address_1(),
-							'streetAddressLine2' => $order->get_billing_address_2(),
-							'zipCode' => $order->get_billing_postcode(),
-							'city' => $order->get_billing_city(),
-							'state' => $order->get_billing_state(),
-							'country' => WC()->countries->countries[$order->get_billing_country()] ?? '',
-							'countryCode' => $order->get_billing_country(),
-						]
-					],
-					'orderId' => "$order_id",
-					'description' => sprintf('Order #%s from %s', $order->get_id(), get_bloginfo('name')),
-					'customId' => (string) $order->get_order_key(),
-					'amount' => [
-						'total' => (float) $order->get_total(),
-						'handling' => 0,
-						'insurance' => 0,
-						'discount' => (float) $order->get_total_discount(),
-						'shipping' => (float) $order->get_shipping_total(),
-						'shippingDiscount' => 0,
-						'totalTax' => (float) $order->get_total_tax(),
-					],
-					'items' => $items
-				]
+			$payment = is_wp_error($created) ? $created : $created['payment'];
+
+			if (!$this->is_usable_payment($payment)) {
+				$code = is_wp_error($payment) ? $this->get_problem($payment)['code'] : '';
+				// What the store's admin can do about it, where PaymentHood said why
+				$hints = array(
+					'appInactive' => 'The app is inactive: its project is unpaid or closed. Renew the project in the PaymentHood console.',
+					'invalidPaymentProfile' => 'No gateway of the app takes the order\'s currency: add one in the PaymentHood console.',
+				);
+
+				$this->log('Payment not started' . (isset($hints[$code]) ? '. ' . $hints[$code] : ''), 'error', array(
+					'order_id' => $order_id,
+					'problem' => is_wp_error($payment) ? $this->get_problem($payment) : 'no payment in the answer',
+				));
+
+				return $this->get_checkout_failure($this->get_failure_kind($payment));
+			}
+
+			// A payment is the order's only under the order's reference
+			if ($payment['referenceId'] !== (string) $order_id) {
+				$this->log('Payment not started: PaymentHood answered with a payment of another reference', 'error', array('order_id' => $order_id));
+
+				return $this->get_checkout_failure('');
+			}
+
+			$binding = $this->bind_payment($order_id, $app, $payment['paymentId']);
+
+			if ($binding !== 'bound') {
+				return $this->get_checkout_failure($binding === 'busy' ? 'uncertain' : '');
+			}
+
+			return $this->continue_payment($order_id, $app, $payment);
+		}
+
+		/**
+		 * The payment the order's reference names, where it is the order's: of its amount and
+		 * its currency.
+		 *
+		 * @return array{status: int, payment: array}|WP_Error
+		 */
+		protected function find_order_payment(WC_Order $order, array $app)
+		{
+			$reference_id = (string) $order->get_id();
+			$found = $this->payment_service->find_payment_by_reference($app['app_id'], $app['key'], $reference_id);
+
+			if (is_wp_error($found)) {
+				return $found;
+			}
+
+			if (!$this->is_usable_payment($found) || $found['referenceId'] !== $reference_id || !$this->is_payment_of_order($found, $order)) {
+				$this->log('Payment not started: the order\'s reference names a payment of another amount or currency', 'error', array(
+					'order_id' => $order->get_id(),
+				));
+
+				return new WP_Error('paymenthood_reference_taken', '', array('status' => 409, 'code' => 'referenceConflict', 'trace_id' => ''));
+			}
+
+			return array('status' => 200, 'payment' => $found);
+		}
+
+		/**
+		 * Sends the payer on with the order's own payment: to a new checkout session of it
+		 * while it is open and the order still awaits it; to the order-received page once it
+		 * is paid, or received and awaiting its confirmation; or, where it ended, back with a
+		 * notice.
+		 */
+		protected function continue_payment(int $order_id, array $app, array $payment): array
+		{
+			if ($this->is_processing_paymenthood_payment_state($payment['status'])) {
+				$order = $this->read_order_fresh($order_id);
+
+				if ($order === null) {
+					return $this->get_checkout_failure('uncertain');
+				}
+
+				// Paid meanwhile (an event, or by hand): the order's own page says so
+				if ($order instanceof WC_Order && $order->is_paid()) {
+					return array(
+						'result'   => 'success',
+						'redirect' => $this->get_payment_return_url($order),
+					);
+				}
+
+				// A link to pay goes only to an order of this plugin that still awaits this
+				// payment, of the order's amount and currency
+				if (
+					!$this->is_paymenthood_order($order)
+					|| !in_array($order->get_status(), array('pending', 'on-hold'), true)
+					|| !$this->is_payment_of_order($payment, $order)
+				) {
+					$this->log('Checkout session not started: the order no longer awaits this payment', 'warning', array(
+						'order_id' => $order_id,
+						'order_status' => $order instanceof WC_Order ? $order->get_status() : '',
+					));
+
+					return $this->is_paymenthood_order($order) && in_array($order->get_status(), array('cancelled', 'refunded', 'failed'), true)
+						? $this->get_ended_payment_failure($order)
+						: $this->get_checkout_failure('');
+				}
+
+				$session = $this->start_checkout_session($order_id, $app, $payment);
+
+				if (is_wp_error($session)) {
+					return $this->get_checkout_failure($this->get_failure_kind($session));
+				}
+
+				return array(
+					'result'   => 'success',
+					'redirect' => $session,
+				);
+			}
+
+			if ($this->is_awaiting_confirmation($payment)) {
+				// Paid, and confirmed by PaymentHood or its provider later: the order waits on
+				// hold, and the order-received page says so. An order the store could not put
+				// on hold is tried again.
+				$order = $this->hold_pending_order($order_id) ? wc_get_order($order_id) : null;
+
+				if (!$order instanceof WC_Order) {
+					$this->log('The order could not be put on hold: it stays pending', 'warning', array('order_id' => $order_id));
+
+					return $this->get_checkout_failure('uncertain');
+				}
+
+				return array(
+					'result'   => 'success',
+					'redirect' => $this->get_payment_return_url($order),
+				);
+			}
+
+			// Paid or ended: no new session. The order takes the payment's state.
+			$outcome = $this->apply_payment_to_order($order_id, $app, $payment['paymentId']);
+			$order = $this->read_order_fresh($order_id);
+
+			if ($order instanceof WC_Order && $order->is_paid()) {
+				return array(
+					'result'   => 'success',
+					'redirect' => $this->get_payment_return_url($order),
+				);
+			}
+
+			return $outcome === self::RETRY || $order === null
+				? $this->get_checkout_failure('uncertain')
+				: $this->get_ended_payment_failure($order);
+		}
+
+		/**
+		 * The checkout's answer for an order whose payment ended, or that ended itself.
+		 *
+		 * @param WC_Order|false $order
+		 */
+		protected function get_ended_payment_failure($order): array
+		{
+			wc_add_notice(
+				__( 'This order’s PaymentHood payment cannot be continued. Check the order’s status, or contact the store for assistance.', 'paymenthood' ),
+				'error'
 			);
 
-			$payment_result = $this->payment_service->create_hosted_payment($this->app_id, $this->token, $body);
+			return array(
+				'result'   => 'failure',
+				'redirect' => $order instanceof WC_Order ? $this->get_public_url($order->get_view_order_url()) : '',
+			);
+		}
 
-			if (!is_wp_error($payment_result)) {
-				$this->log('Payment created successfully', 'info', array(
+		/**
+		 * What the payer is told where the payment could not go on: 'uncertain' where
+		 * PaymentHood's answer was not heard or could not be read, or the order was busy, so a
+		 * try again goes on with the same order and payment; else the refusal's code.
+		 *
+		 * @param mixed $result A WP_Error, or an answer that is not the payment asked for.
+		 */
+		protected function get_failure_kind($result): string
+		{
+			if (!is_wp_error($result) || $result->get_error_code() === 'paymenthood_unusable_answer') {
+				return 'uncertain';
+			}
+
+			$problem = $this->get_problem($result);
+
+			return $problem['status'] === 0 || $problem['status'] >= 500 ? 'uncertain' : $problem['code'];
+		}
+
+		/**
+		 * The checkout's answer where the payment could not go on: one notice in the plugin's
+		 * own words (its log line says more).
+		 *
+		 * @param string $kind 'uncertain', a refusal's code, or '' for any other refusal.
+		 */
+		protected function get_checkout_failure(string $kind): array
+		{
+			switch ($kind) {
+				case 'invalidPaymentProfile':
+					// No gateway of the app takes the order's currency
+					$message = __( 'PaymentHood cannot take payments in this order’s currency. Please choose another payment method.', 'paymenthood' );
+					break;
+
+				case 'appInactive':
+					// The app's project is unpaid or closed, and takes no payment
+					$message = __( 'PaymentHood payments are not available in this store right now. Please choose another payment method.', 'paymenthood' );
+					break;
+
+				case 'uncertain':
+					// PaymentHood's answer was not heard, or the order was busy: the same order
+					// tries again, and goes on with the payment it may have made
+					$message = __( 'The PaymentHood payment page could not be opened just now. Please try again: your order is kept.', 'paymenthood' );
+					break;
+
+				default:
+					$message = __( 'There was a problem starting your PaymentHood payment. Please try again or contact the store for assistance.', 'paymenthood' );
+			}
+
+			wc_add_notice($message, 'error');
+
+			return array(
+				'result'   => 'failure',
+				'messages' => $message,
+			);
+		}
+
+		/**
+		 * The order's payment as PaymentHood's merchant API v2 takes it. Every field is one
+		 * the API knows: it refuses an unknown one (400). The order's total is one of whole
+		 * cents (process_payment() checked it).
+		 */
+		protected function build_payment_request(WC_Order $order): array
+		{
+			$order_id = (string) $order->get_id();
+			$customer_id = (int) $order->get_customer_id();
+			// A guest has no account: the order's own id stands for them, the same on every try
+			$customer = array(
+				'customerId' => $customer_id > 0 ? (string) $customer_id : 'guest-' . $order_id,
+			);
+			$contact = array(
+				'givenName' => (string) $order->get_billing_first_name(),
+				'familyName' => (string) $order->get_billing_last_name(),
+				'email' => (string) $order->get_billing_email(),
+				'telephone' => $this->get_e164_telephone((string) $order->get_billing_phone()),
+			);
+
+			foreach ($contact as $field => $value) {
+				if ($value !== '') {
+					$customer[$field] = $value;
+				}
+			}
+
+			return array(
+				'referenceId' => $order_id,
+				'amount' => array(
+					'value' => $this->format_cents((int) $this->parse_cents($order->get_total())),
+					'currency' => (string) $order->get_currency(),
+				),
+				'captureMode' => 'automatic',
+				'customer' => $customer,
+				'order' => array(
+					'id' => $order_id,
+					'description' => sprintf('Order #%s from %s', $order_id, wp_specialchars_decode(get_bloginfo('name'), ENT_QUOTES)),
+				),
+				'returnUrl' => $this->get_payment_return_url($order),
+			);
+		}
+
+		/**
+		 * Where the payer goes back to: the order-received page, with the order's key, at the
+		 * store's public address.
+		 */
+		protected function get_payment_return_url(WC_Order $order): string
+		{
+			return $this->get_public_url($this->get_return_url($order));
+		}
+
+		/**
+		 * An address of the store's own (under WordPress's home, over http or https, as
+		 * WooCommerce forces its checkout's pages to https) at the store's public address
+		 * where the site sets one (a tunnel to a store on localhost, say), as the payer and
+		 * PaymentHood reach it. Any other address as it is.
+		 */
+		protected function get_public_url(string $url): string
+		{
+			$base = $this->get_public_base_url();
+			$home = (string) preg_replace('#^https?://#i', '', untrailingslashit(home_url('/')));
+			$path = (string) preg_replace('#^https?://#i', '', $url);
+
+			if ($base === untrailingslashit(home_url('/')) || $path === $url) {
+				return $url;
+			}
+
+			if ($path === $home || (strpos($path, $home) === 0 && in_array(substr($path, strlen($home), 1), array('/', '?', '#'), true))) {
+				return $base . substr($path, strlen($home));
+			}
+
+			return $url;
+		}
+
+		/**
+		 * The billing phone in E.164 (+ and up to 15 digits) once its spaces, dots, dashes
+		 * and brackets are dropped, or '' for any other: PaymentHood takes no other form,
+		 * and a local number's country code is not the plugin's to guess.
+		 */
+		protected function get_e164_telephone(string $phone): string
+		{
+			$phone = (string) preg_replace('/[\s().-]+/', '', $phone);
+
+			return preg_match('/^\+[1-9][0-9]{1,14}$/D', $phone) === 1 ? $phone : '';
+		}
+
+		/**
+		 * A new checkout session of the order's payment, and only of the payment the order is
+		 * bound to: its link, saved on the order with its end and the payment it belongs to.
+		 * The link is given only where the final check, under the order's lock, finds the
+		 * order still bound to this payment and still awaiting it, of the payment's amount
+		 * and currency; there an order still pending goes on hold, before the link is
+		 * saved. The link is the payer's secret: it is never logged.
+		 *
+		 * @param array $payment The order's payment, as PaymentHood answered it.
+		 * @return string|WP_Error The link, or why there is none.
+		 */
+		protected function start_checkout_session(int $order_id, array $app, array $payment)
+		{
+			$payment_id = $payment['paymentId'];
+			$order = $this->read_order_fresh($order_id);
+
+			if ($order === null) {
+				return new WP_Error('paymenthood_order_busy', '', array('status' => 0, 'code' => '', 'trace_id' => ''));
+			}
+
+			if (!$order instanceof WC_Order || !$this->is_bound_to($order, $app, $payment_id)) {
+				$this->log('Checkout session refused: the payment is not the order\'s', 'error', array(
 					'order_id' => $order_id,
-					'payment_id' => $payment_result['paymentId'] ?? '',
+					'payment_id' => $payment_id,
 				));
-				$order->update_meta_data('_payment_service_payment_id', $payment_result['paymentId']);
-				$order->update_meta_data('_payment_service_redirect_url', $payment_result['redirectUrl']);
-				$order->add_order_note(
-					sprintf(
-						/* translators: %s: PaymentHood payment ID. */
-						__( 'PaymentHood payment initiated. Payment ID: %s', 'paymenthood' ),
-						$payment_result['paymentId']
-					),
-					0,
-					true
-				);
 
-				// Save Fee details from API
-				if (isset($payment_result['feeBreakdown'])) {
-					$provider_fee = (float) $payment_result['feeBreakdown']['providerFee'];
-					$app_fee = (float) $payment_result['feeBreakdown']['appFee'];
-					
-					$order->update_meta_data('_provider_fee', $provider_fee);
-					$order->update_meta_data('_app_fee', $app_fee);
-					$order->update_meta_data('_net_amount', (float) $payment_result['feeBreakdown']['netAmount']);
-					
-					$this->log('Provider Fee saved: ' . $provider_fee, 'info');
-					$this->log('App Fee saved: ' . $app_fee, 'info');
+				return new WP_Error('paymenthood_not_bound', '', array('status' => 409, 'code' => '', 'trace_id' => ''));
+			}
+
+			$session = $this->payment_service->create_checkout_session($app['app_id'], $app['key'], $payment_id);
+
+			if (is_wp_error($session)) {
+				$this->log('Checkout session not started', 'error', array(
+					'order_id' => $order_id,
+					'payment_id' => $payment_id,
+					'problem' => $this->get_problem($session),
+				));
+
+				return $session;
+			}
+
+			$url = is_string($session['url'] ?? null) ? $session['url'] : '';
+
+			// The payer's browser goes to PaymentHood's checkout over https, and for this payment alone
+			if (strtolower((string) wp_parse_url($url, PHP_URL_SCHEME)) !== 'https' || ($session['paymentId'] ?? $payment_id) !== $payment_id) {
+				$this->log('Checkout session not usable: no https address of this payment in the answer', 'error', array(
+					'order_id' => $order_id,
+					'payment_id' => $payment_id,
+				));
+
+				return new WP_Error('paymenthood_unusable_answer', '', array('status' => 201, 'code' => '', 'trace_id' => ''));
+			}
+
+			$expire_time = strtotime(is_string($session['expireTime'] ?? null) ? $session['expireTime'] : '');
+
+			[$locked, $result] = $this->with_order_lock($order_id, function () use ($order_id, $app, $payment, $payment_id, $url, $expire_time): string {
+				$order = $this->read_order_fresh($order_id);
+
+				if ($order === null) {
+					return 'failed';
 				}
 
+				if (
+					!$this->is_paymenthood_order($order) || !$this->is_bound_to($order, $app, $payment_id)
+					|| !in_array($order->get_status(), array('pending', 'on-hold'), true)
+					|| !$this->is_payment_of_order($payment, $order)
+				) {
+					return 'refused';
+				}
+
+				// A link to pay: the order waits on hold for its payment, if it is still
+				// pending, and the link is kept only once it does
+				if ($order->get_status() === 'pending' && !$order->update_status('on-hold', __( 'Pending payment in PaymentHood.', 'paymenthood' ))) {
+					return 'failed';
+				}
+
+				$order->update_meta_data('_payment_service_redirect_url', $url);
+				$order->update_meta_data('_payment_service_redirect_expires', $expire_time !== false ? $expire_time : 0);
+				$order->update_meta_data('_payment_service_redirect_payment_id', $payment_id);
 				$order->save();
 
-				$redirect_url = $payment_result['redirectUrl'];
+				return 'given';
+			});
 
-				$order->update_status('on-hold', __( 'Pending payment in PaymentHood.', 'paymenthood' ));
+			if (!$locked || $result === 'failed') {
+				$this->log('Checkout session not given: the order was busy, or did not go on hold', 'warning', array('order_id' => $order_id));
 
-				return array(
-					'result' => 'success',
-					'redirect' => $redirect_url,
-				);
-			} else {
-				wc_add_notice(
-					__( 'There was a problem starting your PaymentHood payment. Please try again or contact the store for assistance.', 'paymenthood' ),
-					'error'
-				);
-
-				return array(
-					'result'   => 'failure',
-					'messages' => __( 'There was a problem starting your PaymentHood payment. Please try again or contact the store for assistance.', 'paymenthood' ),
-				);
+				return new WP_Error('paymenthood_order_busy', '', array('status' => 0, 'code' => '', 'trace_id' => ''));
 			}
+
+			if ($result === 'refused') {
+				$this->log('Checkout session not given: the order is no longer bound to this payment, or no longer awaits it', 'warning', array(
+					'order_id' => $order_id,
+					'payment_id' => $payment_id,
+				));
+
+				return new WP_Error('paymenthood_not_bound', '', array('status' => 409, 'code' => '', 'trace_id' => ''));
+			}
+
+			return $url;
+		}
+
+		/**
+		 * The payer's link to the order's open payment: the one the order keeps for that
+		 * payment while it lasts five minutes more, else a new one.
+		 *
+		 * @param array $payment The order's payment, as PaymentHood answered it.
+		 */
+		protected function get_checkout_url(WC_Order $order, array $app, array $payment): string
+		{
+			$payment_id = $payment['paymentId'];
+
+			if (!$this->is_payment_id($payment_id)) {
+				return '';
+			}
+
+			$url = (string) $order->get_meta('_payment_service_redirect_url');
+			$expires = (int) $order->get_meta('_payment_service_redirect_expires');
+
+			if (
+				$url !== ''
+				&& $expires > time() + 5 * MINUTE_IN_SECONDS
+				&& (string) $order->get_meta('_payment_service_redirect_payment_id') === $payment_id
+			) {
+				return $url;
+			}
+
+			$session = $this->start_checkout_session((int) $order->get_id(), $app, $payment);
+
+			return is_string($session) ? $session : '';
+		}
+
+		/**
+		 * A refusal's HTTP status, code and trace id, as the merchant API v2 client keeps them
+		 * with its error: status 0 where PaymentHood could not be reached.
+		 *
+		 * @return array{status: int, code: string, trace_id: string}
+		 */
+		protected function get_problem(WP_Error $error): array
+		{
+			$data = $error->get_error_data();
+			$data = is_array($data) ? $data : array();
+
+			return array(
+				'status' => (int) ($data['status'] ?? 0),
+				'code' => (string) ($data['code'] ?? ''),
+				'trace_id' => (string) ($data['trace_id'] ?? ''),
+			);
 		}
 
 		/**
@@ -2790,12 +3825,13 @@ function paymenthood_init_gateway_class()
 		 */
 		protected function get_request_authorization_header(): string
 		{
+			// A token is compared as it was sent, trimmed alone: sanitizing would change what is compared
 			if (isset($_SERVER['HTTP_AUTHORIZATION'])) {
-				return sanitize_text_field(wp_unslash($_SERVER['HTTP_AUTHORIZATION']));
+				return trim((string) wp_unslash($_SERVER['HTTP_AUTHORIZATION'])); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Compared with hash_equals(), never output or stored.
 			}
 
 			if (isset($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])) {
-				return sanitize_text_field(wp_unslash($_SERVER['REDIRECT_HTTP_AUTHORIZATION']));
+				return trim((string) wp_unslash($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Compared with hash_equals(), never output or stored.
 			}
 
 			if (function_exists('getallheaders')) {
@@ -2814,24 +3850,13 @@ function paymenthood_init_gateway_class()
 		}
 
 		/**
-		 * Checks the signature PaymentHood puts on every webhook (Standard Webhooks)
-		 * with the signing secret of the app whose webhook token was just checked.
-		 *
-		 * A store connected by an older version has no signing secret: its webhooks
-		 * are checked by the token alone, as before, until it connects again. A
-		 * refusal is logged once, with its reason, and for a webhook outside the time
-		 * window the clock difference; never with the secret, a header or the body.
+		 * Checks the signature PaymentHood puts on every event (Standard Webhooks) with
+		 * the signing secret of the shop of the app the event names. A refusal is logged
+		 * once, with its reason, and for an event outside the time window the clock
+		 * difference; never with the secret, a header or the body.
 		 */
-		protected function is_webhook_signature_accepted(string $raw_body): bool
+		protected function is_webhook_signature_accepted(string $raw_body, array $app): bool
 		{
-			if ($this->webhook_signing_secret === '') {
-				$this->log('Webhook signature not checked: no signing secret is stored for the active app, so only the webhook token was checked. Connect again (Connect to another project, and choose the same project) to fetch it.', 'warning', array(
-					'environment' => $this->get_active_environment_label(),
-				));
-
-				return true;
-			}
-
 			// The headers are only compared and hashed, never stored or shown, and
 			// sanitising them would change the bytes the signature covers.
 			$server = wp_unslash($_SERVER); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
@@ -2846,7 +3871,7 @@ function paymenthood_init_gateway_class()
 				$headers['id'],
 				$headers['timestamp'],
 				$headers['signature'],
-				$this->webhook_signing_secret,
+				$app['webhook_signing_secret'],
 				time(),
 				$clock_difference
 			);
@@ -2855,7 +3880,10 @@ function paymenthood_init_gateway_class()
 				return true;
 			}
 
-			$context = array('reason' => $result);
+			$context = array(
+				'reason' => $result,
+				'environment' => $app['environment'],
+			);
 
 			if ($result === 'outside_window') {
 				$context['clock_difference_seconds'] = $clock_difference;
@@ -2863,7 +3891,7 @@ function paymenthood_init_gateway_class()
 
 			$this->log(
 				'Webhook refused: its signature is not valid.' . ($result === 'mismatch'
-					? ' If the signing secret of the app was rotated in the PaymentHood console, connect again (Connect to another project, and choose the same project) to fetch the new one.'
+					? ' If the shop’s signing secret was rotated in the PaymentHood console, connect again (Connect to another project, and choose the same project) to fetch the new one.'
 					: ''),
 				'error',
 				$context
@@ -2872,204 +3900,630 @@ function paymenthood_init_gateway_class()
 			return false;
 		}
 
+		/**
+		 * PaymentHood's events, which each app's shop posts to ?wc-api=payment_webhook.
+		 */
 		public function payment_webhook_handler()
 		{
-			try {
-				$auth_header = $this->get_request_authorization_header();
-				$token = preg_match('/^Bearer\s+(\S+)$/i', $auth_header, $m) ? $m[1] : '';
+			$answer = $this->handle_payment_event(function (): ?string {
+				return $this->read_event_body();
+			});
 
-				if (empty($token) || !hash_equals($this->webhook_token, $token)) {
-					throw new \RuntimeException('Invalid authorization token', 401);
+			status_header($answer[0]);
+			exit(esc_html($answer[1]));
+		}
+
+		/**
+		 * The request's body, up to 64 KB: null for a longer one, which is read no further.
+		 */
+		protected function read_event_body(): ?string
+		{
+			$length = isset($_SERVER['CONTENT_LENGTH']) ? (int) $_SERVER['CONTENT_LENGTH'] : 0; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Cast to a number.
+
+			if ($length > self::EVENT_BODY_LIMIT) {
+				return null;
+			}
+
+			$body = file_get_contents('php://input', false, null, 0, self::EVENT_BODY_LIMIT + 1);
+
+			return is_string($body) && strlen($body) <= self::EVENT_BODY_LIMIT ? $body : null;
+		}
+
+		/**
+		 * Takes one event, a CloudEvent of the merchant API v2 telling that a payment
+		 * changed: the payment is read back from PaymentHood, and its order takes what it
+		 * says. The event itself is trusted for nothing more.
+		 *
+		 * The event carries, as its Bearer token, the webhook token of the app its source
+		 * names, and that app's shop's signature (Standard Webhooks), made at most 5
+		 * minutes from the store's clock. The app is the event's, not the active mode's,
+		 * so a switch between sandbox and live strands none of the other app's events. The
+		 * body is not read before the token is found to be one of the store's apps', nor
+		 * read past 64 KB, and nothing is acted on before the signature is checked.
+		 *
+		 * @param callable(): ?string $read_body The body exactly as it came (the signature
+		 *                                       covers its bytes), or null where it is
+		 *                                       longer than 64 KB.
+		 * @return array{0: int, 1: string} The HTTP status and the answer's text: 2xx only for
+		 *                                  an event processed, 4xx for one that can never be
+		 *                                  taken, 5xx for one that may be taken later
+		 *                                  (PaymentHood sends a non-2xx one again).
+		 */
+		public function handle_payment_event(callable $read_body): array
+		{
+			$apps = $this->get_connected_apps();
+			$token = preg_match('/^Bearer\s+(\S+)$/i', $this->get_request_authorization_header(), $m) ? $m[1] : '';
+			$is_store_token = false;
+
+			// Every app's token is compared, so the time taken does not tell which one matched.
+			foreach ($apps as $candidate) {
+				$is_store_token = ($token !== '' && hash_equals($candidate['webhook_token'], $token)) || $is_store_token;
+			}
+
+			if (!$is_store_token) {
+				return $this->refuse_event(401, 'Invalid authorization token');
+			}
+
+			$raw_body = $read_body();
+
+			if ($raw_body === null) {
+				return $this->refuse_event(413, 'The event is too large');
+			}
+
+			$event = json_decode($raw_body, true);
+			$source = is_array($event) && is_string($event['source'] ?? null) ? $event['source'] : '';
+			$app = null;
+
+			foreach ($apps as $candidate) {
+				if ($source === '/v2/apps/' . $candidate['app_id']) {
+					$app = $candidate;
+				}
+			}
+
+			if ($app === null) {
+				return $this->refuse_event(400, 'The event names no app of this store');
+			}
+
+			if (!hash_equals($app['webhook_token'], $token)) {
+				return $this->refuse_event(401, 'Invalid authorization token');
+			}
+
+			if (!$this->is_webhook_signature_accepted($raw_body, $app)) {
+				return array(401, 'Invalid webhook signature');
+			}
+
+			$type = $event['type'] ?? null;
+
+			if (!is_string($type) || $type === '') {
+				return $this->refuse_event(400, 'The event has no type');
+			}
+
+			// A test event shows the subscription works. A type this version does not act on
+			// is skipped, and answered so: more come, and none is for it.
+			if ($type !== 'payment.updated') {
+				$this->log('Webhook event taken with nothing to do', 'info', array(
+					'type' => preg_match('/^[A-Za-z0-9._-]{1,64}$/D', $type) === 1 ? $type : '',
+					'environment' => $app['environment'],
+				));
+
+				return array(200, 'OK');
+			}
+
+			$payment_id = $event['data']['paymentId'] ?? null;
+
+			if (!$this->is_payment_id($payment_id)) {
+				return $this->refuse_event(400, 'The event names no payment');
+			}
+
+			// Read to find the payment's order; read again under the order's lock to act on it
+			$payment = $this->payment_service->get_payment($app['app_id'], $app['key'], $payment_id);
+
+			if (is_wp_error($payment)) {
+				if ($this->get_problem($payment)['status'] === 404) {
+					// A payment the shop does not have can never be read
+					return $this->refuse_event(404, 'Unknown payment');
 				}
 
-				$raw_body = (string) file_get_contents('php://input');
+				return $payment->get_error_code() === 'paymenthood_unusable_answer'
+					? $this->refuse_event(502, 'PaymentHood\'s answer could not be read')
+					: $this->refuse_event(503, 'PaymentHood could not be read');
+			}
 
-				// The signature covers the body exactly as it came, so it is checked
-				// before anything reads the body.
-				if (!$this->is_webhook_signature_accepted($raw_body)) {
-					status_header(401);
-					exit('Invalid webhook signature');
-				}
+			if (!$this->is_usable_payment($payment, $payment_id)) {
+				return $this->refuse_event(502, 'PaymentHood\'s answer is not the payment');
+			}
 
-				if (empty($raw_body)) {
-					throw new \RuntimeException('Empty request body', 400);
-				}
+			// Every payment of the plugin is made with its order's id as its reference: the order
+			// is the one whose id reads back as exactly that reference.
+			$reference_id = $payment['referenceId'];
+			$order = preg_match('/^[1-9][0-9]{0,18}$/D', $reference_id) === 1 ? wc_get_order($reference_id) : false;
 
-				$data = json_decode($raw_body, true);
+			if (!$this->is_paymenthood_order($order) || (string) $order->get_id() !== $reference_id) {
+				return $this->refuse_event(404, 'The payment names no order of this store');
+			}
 
-				if (json_last_error() !== JSON_ERROR_NONE) {
-					throw new \RuntimeException('Invalid JSON payload: ' . json_last_error_msg(), 400);
-				}
+			if ($this->get_order_binding($order)['payment_id'] === '') {
+				// The order is bound as its payment is made: a binding on its way comes later
+				return $this->refuse_event(503, 'The order is not bound to its payment yet');
+			}
 
-				$order_id = absint($data['payment']['referenceId'] ?? 0);
-				$payment_state = sanitize_key((string) ($data['payment']['paymentState'] ?? ''));
+			// Only the order's own payment, of the app and shop that sent the event, changes it
+			if (!$this->is_bound_to($order, $app, $payment_id)) {
+				$this->log('Webhook event ignored: the order is bound to another payment, app or shop', 'warning', array(
+					'order_id' => $order->get_id(),
+					'payment_id' => $payment_id,
+					'environment' => $app['environment'],
+				));
 
-				if ($order_id === 0) {
-					throw new \RuntimeException('Missing referenceId in payload', 400);
-				}
+				return array(200, 'OK');
+			}
 
-				$this->log('Webhook state transition', 'info', [
-					'order_id'      => $order_id,
-					'payment_state' => $payment_state,
-				]);
+			$this->log('Webhook state transition', 'info', array(
+				'order_id' => $order->get_id(),
+				'payment_status' => $payment['status'],
+				'environment' => $app['environment'],
+			));
 
-				$this->update_order_status($order_id);
+			switch ($this->apply_payment_to_order((int) $order->get_id(), $app, $payment_id)) {
+				case self::APPLIED:
+				case self::UNCHANGED:
+					return array(200, 'OK');
 
-				status_header(200);
-				exit('OK');
+				case self::INVALID:
+					return $this->refuse_event(422, 'The payment cannot be put on its order');
 
-			} catch (\Throwable $e) {
-				$this->log('Webhook request failed', 'error', [
-					'reason' => $e->getMessage(),
-					'code'   => $e->getCode(),
-				]);
-				status_header($e->getCode() >= 400 ? $e->getCode() : 400);
-				exit( esc_html( $e->getMessage() ) );
+				default:
+					return $this->refuse_event(500, 'The order did not take the payment\'s state');
 			}
 		}
 
-		protected function payment_state_handler($order_status, $payment_state)
+		/**
+		 * An event not taken: logged with its reason alone, never with the token, a header or
+		 * the body.
+		 *
+		 * @return array{0: int, 1: string}
+		 */
+		protected function refuse_event(int $status, string $reason): array
 		{
-			switch (strtolower($payment_state)) {
+			$this->log('Webhook request failed', $status === 503 ? 'warning' : 'error', array(
+				'reason' => $reason,
+				'code'   => $status,
+			));
 
-				case 'refunding':
-					// Only move to on-hold if order hasn't already reached a further state.
-					return in_array($order_status, ['processing', 'completed'], true)
-						? $order_status
-						: 'on-hold';
+			return array($status, $reason);
+		}
 
-				case 'refunded':
-					// Always reflect an internal PaymentHood refund, even from 'completed'.
-					return 'refunded';
-
+		/**
+		 * What a payment of the merchant API v2 means for its order: paid (captured and
+		 * ready to fulfil), refunded (all of it), dispute_lost, dispute_open,
+		 * partly_refunded, failed (ended unpaid: failed, canceled or expired), pending (not
+		 * paid yet), held (captured, but held for review, its refund on its way, its
+		 * amounts in two currencies, or not ready to fulfil for another reason), or
+		 * indeterminate (captured, with an amount that does not read as money). '' for a
+		 * status this version does not know.
+		 */
+		protected function get_payment_state(array $payment): string
+		{
+			switch ((string) ($payment['status'] ?? '')) {
 				case 'captured':
-					// Never downgrade a completed order back to processing.
-					return $order_status === 'completed' ? 'completed' : 'processing';
+					if (($payment['pendingOperation'] ?? null) === 'refund') {
+						return 'held';
+					}
+
+					$refunded = $payment['refundedAmount'] ?? null;
+					$captured = $payment['capturedAmount'] ?? null;
+
+					// An amount that is there but does not read as money tells nothing: never zero
+					if (($refunded !== null && !$this->is_money($refunded)) || ($captured !== null && !$this->is_money($captured))) {
+						return 'indeterminate';
+					}
+
+					$refunded_cents = $this->get_money_cents($refunded);
+					$is_partly_refunded = false;
+
+					if ($refunded_cents !== null && $refunded_cents > 0) {
+						$captured_cents = $this->get_money_cents($captured);
+
+						// Compared in one currency alone: amounts in two are a person's to judge
+						if ($captured_cents === null || !is_string($refunded['currency'] ?? null) || $refunded['currency'] !== ($captured['currency'] ?? null)) {
+							return 'held';
+						}
+
+						if ($refunded_cents >= $captured_cents) {
+							return 'refunded';
+						}
+
+						$is_partly_refunded = true;
+					}
+
+					$dispute = $payment['dispute']['status'] ?? null;
+
+					if ($dispute === 'lost') {
+						return 'dispute_lost';
+					}
+
+					if ($dispute === 'open') {
+						return 'dispute_open';
+					}
+
+					if ($is_partly_refunded) {
+						return 'partly_refunded';
+					}
+
+					return ($payment['review']['status'] ?? '') !== 'held' && ($payment['readyForFulfillment'] ?? false) === true
+						? 'paid'
+						: 'held';
 
 				case 'failed':
-					// Terminal failure – no retry possible. Cancel so WooCommerce
-					// restores reserved stock automatically.
-					return 'cancelled';
-
-				case 'disputed':
-					// Chargeback filed. Mark as failed to flag for admin review.
-					// Stock has likely already been fulfilled; do not restore it.
+				case 'canceled':
+				case 'expired':
 					return 'failed';
 
 				case 'created':
+				case 'pending':
 				case 'authorized':
-				case 'authorizing':
-				case 'approved':
-				case 'capturing':
-				case 'saleinprogress':
-				case 'providerauthorizedhold':
-				case 'cancelling':
-				case 'capturedhold':
-					// Never walk back an already-paid or completed order.
-					return in_array($order_status, ['processing', 'completed'], true)
-						? $order_status
-						: 'on-hold';
+					return 'pending';
 
 				default:
-					return $order_status;
+					return '';
 			}
 		}
 
+		/**
+		 * Reads the order's payment from PaymentHood and puts its state on the order, as
+		 * the order-received page does when the payer comes back.
+		 */
 		public function update_order_status($order_id)
 		{
 			$order = wc_get_order($order_id);
 
-			if (!$order) {
+			// Block truly terminal statuses that should never be overwritten, before
+			// anything is asked of PaymentHood. 'completed' is intentionally excluded so
+			// that a PaymentHood refund can still move a completed order to 'refunded'.
+			if (!$this->is_paymenthood_order($order) || in_array($order->get_status(), ['cancelled', 'failed', 'refunded'], true)) {
 				return;
 			}
 
-			$order_status = $order->get_status();
+			$app = $this->get_order_app($order);
 
-			// Block truly terminal statuses that should never be overwritten.
-			// 'completed' is intentionally excluded so that a PaymentHood internal
-			// refund can still transition a completed order to 'refunded'.
-			if (in_array($order_status, ['cancelled', 'failed', 'refunded'], true)) {
+			if ($app === null) {
 				return;
 			}
 
-			$payment_details = $this->payment_service->get_payment_by_reference_id($this->app_id, $this->token, $order_id);
+			$this->apply_payment_to_order((int) $order->get_id(), $app, $this->get_order_binding($order)['payment_id']);
+		}
 
-			if (is_wp_error($payment_details)) {
-				return;
-			}
+		/**
+		 * Puts a payment's state on its order, all under the order's lock: the payment read
+		 * again from PaymentHood, then the order read again past the caches (so an older
+		 * read of either never wins), and only the payment the order is bound to, of the
+		 * app and shop it is bound to, under the order's reference.
+		 *
+		 * @return string APPLIED (the order changed), UNCHANGED (nothing to change, on
+		 *                purpose), INVALID (the payment cannot be put on the order), or RETRY
+		 *                (the order is busy, not bound yet or could not be read fresh,
+		 *                PaymentHood could not be read, or WooCommerce did not save the
+		 *                change).
+		 */
+		protected function apply_payment_to_order(int $order_id, array $app, string $payment_id): string
+		{
+			[$locked, $outcome] = $this->with_order_lock($order_id, function () use ($order_id, $app, $payment_id): string {
+				$payment = $this->payment_service->get_payment($app['app_id'], $app['key'], $payment_id);
 
-			$payment_state = $payment_details['paymentState'] ?? '';
-
-			// Always sync the latest fee breakdown from the API, regardless of status change.
-			$this->sync_payment_fees($order, $payment_details);
-
-			// Cache refund eligibility for the admin info notice (shown on order edit page).
-			if (array_key_exists('canRefund', $payment_details)) {
-				$order->update_meta_data('_paymenthood_can_refund', $payment_details['canRefund'] ? '1' : '0');
-				$cached_provider = $this->extract_provider_name($payment_details);
-				if ($cached_provider !== '') {
-					$order->update_meta_data('_paymenthood_provider_name', $cached_provider);
+				if (is_wp_error($payment)) {
+					return $this->get_problem($payment)['status'] === 404 ? self::INVALID : self::RETRY;
 				}
+
+				if (!$this->is_usable_payment($payment, $payment_id)) {
+					return self::RETRY;
+				}
+
+				// The order as it is after the payment's read: what is done is decided on it
+				$order = $this->read_order_fresh($order_id);
+
+				if ($order === null) {
+					return self::RETRY;
+				}
+
+				if (!$this->is_paymenthood_order($order)) {
+					return self::INVALID;
+				}
+
+				if ($this->get_order_binding($order)['payment_id'] === '') {
+					return self::RETRY;
+				}
+
+				if (!$this->is_bound_to($order, $app, $payment_id)) {
+					$this->log('Payment ignored: the order is bound to another payment, app or shop', 'warning', array(
+						'order_id' => $order_id,
+						'payment_id' => $payment_id,
+					));
+
+					return self::UNCHANGED;
+				}
+
+				if ($payment['referenceId'] !== (string) $order_id) {
+					$this->log('Payment not put on the order: it names another order', 'error', array(
+						'order_id' => $order_id,
+						'payment_id' => $payment_id,
+					));
+
+					return self::INVALID;
+				}
+
+				return $this->put_payment_on_order($order, $payment);
+			});
+
+			return $locked ? $outcome : self::RETRY;
+		}
+
+		/**
+		 * The order's change for its own payment's state, under the order's guards: a
+		 * cancelled, failed or refunded order never changes (money received for one that
+		 * ended unpaid is told to the admin), and a paid one (any paid status, custom ones
+		 * too) is never cancelled or put back on hold.
+		 */
+		protected function put_payment_on_order(WC_Order $order, array $payment): string
+		{
+			$order_status = $order->get_status();
+			$payment_id = $payment['paymentId'];
+			$state = $this->get_payment_state($payment);
+
+			if (in_array($order_status, ['cancelled', 'failed', 'refunded'], true)) {
+				$is_money_received = $state === 'paid' || ($state === 'held' && ($payment['pendingOperation'] ?? null) !== 'refund');
+
+				return $order_status !== 'refunded' && $is_money_received ? $this->flag_capture_of_ended_order($order, $payment) : self::UNCHANGED;
+			}
+
+			// Always sync the fees and the gateway, regardless of status change.
+			$this->sync_payment_details($order, $payment);
+
+			$this->log('Payment state fetched', 'info', [
+				'order_id' => $order->get_id(),
+				'current_status' => $order_status,
+				'payment_status' => $payment['status'],
+				'payment_state' => $state,
+			]);
+
+			switch ($state) {
+				case 'paid':
+					return $this->complete_order($order, $payment);
+
+				case 'refunded':
+					// Always reflect a PaymentHood refund of the whole payment, even from 'completed'.
+					return $this->set_order_status($order, 'refunded', __( 'Order status synced from PaymentHood.', 'paymenthood' ));
+
+				case 'partly_refunded':
+					// A part refunded at the provider: the order is not refunded, and its admin is told
+					$refunded = $this->format_cents((int) $this->get_money_cents($payment['refundedAmount'])) . ' ' . $payment['refundedAmount']['currency'];
+
+					return $this->get_note_outcome($this->add_order_note_once($order, $payment_id, 'refund:' . $refunded, sprintf(
+						/* translators: %s: the amount refunded, with its currency. */
+						__( 'PaymentHood shows %s of this payment refunded, a part of it: the order stays as it is.', 'paymenthood' ),
+						$refunded
+					)));
+
+				case 'dispute_open':
+					// A chargeback filed: the admin is told at once, and the order waits for its outcome
+					$noted = $this->add_order_note_once($order, $payment_id, 'dispute:open', __('Payment disputed (chargeback). Review this order immediately — do not ship if not yet fulfilled.', 'paymenthood'));
+
+					if ($noted === self::NOTE_ADDED) {
+						$this->notify_admin_disputed_order($order);
+					}
+
+					return $this->get_note_outcome($noted);
+
+				case 'dispute_lost':
+					// The money went back to the payer. Marked failed to flag it for the admin's
+					// review; stock has likely already been fulfilled, so it is not restored.
+					$outcome = $this->set_order_status(
+						$order,
+						'failed',
+						__('Payment disputed (chargeback). Review this order immediately — do not ship if not yet fulfilled.', 'paymenthood')
+					);
+
+					if ($outcome === self::APPLIED) {
+						$this->notify_admin_disputed_order($order);
+					}
+
+					return $outcome;
+
+				case 'failed':
+					// Ended unpaid (failed, canceled or expired): cancel so WooCommerce restores
+					// reserved stock automatically. A paid order is never cancelled by it.
+					return $this->is_paid_status($order_status)
+						? self::UNCHANGED
+						: $this->set_order_status($order, 'cancelled', __( 'Order status synced from PaymentHood.', 'paymenthood' ));
+
+				case 'pending':
+					// Not paid yet: an order still pending waits on hold, and no other changes
+					return $order_status === 'pending'
+						? $this->set_order_status($order, 'on-hold', __( 'Order status synced from PaymentHood.', 'paymenthood' ))
+						: self::UNCHANGED;
+
+				case 'held':
+					// Held for review, a refund on its way, or amounts in two currencies: the order stays as it is.
+					return self::UNCHANGED;
+
+				case 'indeterminate':
+					// An amount that does not read as money tells nothing, and is never taken for none
+					$this->log('Payment not put on its order: an amount PaymentHood tells of it does not read as money', 'warning', array(
+						'order_id' => $order->get_id(),
+						'payment_id' => $payment_id,
+					));
+
+					return self::UNCHANGED;
+
+				default:
+					// A status of a later version of PaymentHood's: nothing to do now, and no reason to be sent it again
+					$this->log('Payment not put on its order: its status is one this version does not know', 'warning', array(
+						'order_id' => $order->get_id(),
+						'payment_status' => preg_match('/^[A-Za-z]{1,32}$/D', $payment['status']) === 1 ? $payment['status'] : '',
+					));
+
+					return self::UNCHANGED;
+			}
+		}
+
+		/**
+		 * The order paid by its captured payment, its transaction id the payment's id, its
+		 * completion run once and checked as WooCommerce saved it, and the capture kept on
+		 * the order (a refund takes back that, whole). An order paid already (by hand, say)
+		 * takes the transaction id it lacks, with a note, and nothing more. A payment that
+		 * tells no captured amount completes nothing yet (a later read does); one in another
+		 * currency, or short of the order's total, completes nothing: the order waits on
+		 * hold, with a note.
+		 */
+		protected function complete_order(WC_Order $order, array $payment): string
+		{
+			$order_id = (int) $order->get_id();
+			$payment_id = $payment['paymentId'];
+			$order_status = $order->get_status();
+			$captured = $payment['capturedAmount'] ?? null;
+			$captured_cents = $this->get_money_cents($captured);
+
+			// What was captured, never what was asked for: none told yet is nothing to act on
+			if ($captured_cents === null || !is_string($captured['currency'] ?? null) || $captured['currency'] === '') {
+				$this->log('Payment not completed: PaymentHood tells no captured amount yet', 'warning', array(
+					'order_id' => $order_id,
+					'payment_id' => $payment_id,
+				));
+
+				return self::UNCHANGED;
+			}
+
+			$order_cents = $this->parse_cents($order->get_total());
+
+			if ($captured['currency'] !== (string) $order->get_currency() || $order_cents === null || $captured_cents < $order_cents) {
+				$noted = $this->add_order_note_once($order, $payment_id, 'short', sprintf(
+					/* translators: 1: the amount captured, with its currency, 2: the order's total, with its currency. */
+					__( 'PaymentHood captured %1$s, which does not cover the order’s total of %2$s: the order waits on hold for you to check it.', 'paymenthood' ),
+					$this->format_cents($captured_cents) . ' ' . $captured['currency'],
+					($order_cents !== null ? $this->format_cents($order_cents) : (string) $order->get_total()) . ' ' . $order->get_currency()
+				));
+
+				if ($noted === self::NOTE_FAILED) {
+					return self::RETRY;
+				}
+
+				if ($order_status === 'pending') {
+					return $this->set_order_status($order, 'on-hold', __( 'Order status synced from PaymentHood.', 'paymenthood' ));
+				}
+
+				return $this->get_note_outcome($noted);
+			}
+
+			// The capture verified to pay the order: a refund takes back this, whole
+			if (
+				(string) $order->get_meta('_paymenthood_captured_amount') !== $this->format_cents($captured_cents)
+				|| (string) $order->get_meta('_paymenthood_captured_currency') !== $captured['currency']
+			) {
+				$order->update_meta_data('_paymenthood_captured_amount', $this->format_cents($captured_cents));
+				$order->update_meta_data('_paymenthood_captured_currency', $captured['currency']);
 				$order->save_meta_data();
 			}
 
-			$this->log('Payment state fetched', 'info', [
-				'order_id' => $order_id,
-				'current_status' => $order_status,
-				'payment_state' => $payment_state
-			]);
+			if ($this->is_paid_status($order_status)) {
+				// Paid already, by this payment or by hand: completion does not run again
+				if ((string) $order->get_transaction_id() !== '') {
+					return self::UNCHANGED;
+				}
 
-			$new_order_status = $this->payment_state_handler(
-				$order_status,
-				$payment_state
-			);
+				$noted = $this->add_order_note_once($order, $payment_id, 'paid-before', sprintf(
+					/* translators: %s: PaymentHood payment ID. */
+					__( 'PaymentHood captured this order’s payment (Payment ID: %s); the order was marked paid already.', 'paymenthood' ),
+					$payment_id
+				));
 
-			if ($order_status === $new_order_status) {
-				return;
+				if ($noted === self::NOTE_FAILED) {
+					return self::RETRY;
+				}
+
+				$order->set_transaction_id($payment_id);
+				$order->save();
+
+				return self::APPLIED;
 			}
 
-			if ($new_order_status === 'processing') {
-				$order->payment_complete();
-			} elseif (strtolower($payment_state) === 'disputed') {
-				$order->update_status(
-					$new_order_status,
-					__('Payment disputed (chargeback). Review this order immediately — do not ship if not yet fulfilled.', 'paymenthood')
-				);
-				$this->notify_admin_disputed_order($order);
-			} else {
-				$order->update_status($new_order_status, __( 'Order status synced from PaymentHood.', 'paymenthood' ));
+			// The payment's id is the order's transaction id.
+			if (!$order->payment_complete($payment_id)) {
+				$this->log('WooCommerce did not complete the order\'s payment', 'error', array('order_id' => $order_id));
+
+				return self::RETRY;
+			}
+
+			// What WooCommerce saved: a status a hook or a filter changed is no completed payment
+			$saved = $this->read_order_fresh($order_id);
+
+			if (!$saved instanceof WC_Order || !$this->is_paid_status($saved->get_status())) {
+				$this->log('The order\'s payment was completed, but its status saved is not a paid one', 'error', array(
+					'order_id' => $order_id,
+					'saved_status' => $saved instanceof WC_Order ? $saved->get_status() : '',
+				));
+
+				return self::RETRY;
 			}
 
 			$this->log('Order status updated', 'info', [
 				'order_id' => $order_id,
 				'old_status' => $order_status,
-				'new_status' => $new_order_status,
-				'payment_state' => $payment_state
+				'new_status' => $saved->get_status(),
+				'payment_state' => 'paid',
 			]);
+
+			return self::APPLIED;
 		}
 
-		protected function sync_payment_fees(WC_Order $order, array $payment_details): void
+		/**
+		 * The order moved to a status, where it is not in it already.
+		 */
+		protected function set_order_status(WC_Order $order, string $status, string $note): string
 		{
-			$fee_breakdown = $payment_details['feeBreakdown'] ?? null;
+			$old_status = $order->get_status();
 
-			if (!is_array($fee_breakdown)) {
-				return;
+			if ($old_status === $status) {
+				return self::UNCHANGED;
 			}
 
+			if (!$order->update_status($status, $note)) {
+				$this->log('WooCommerce did not change the order\'s status', 'error', array(
+					'order_id' => $order->get_id(),
+					'new_status' => $status,
+				));
+
+				return self::RETRY;
+			}
+
+			$this->log('Order status updated', 'info', [
+				'order_id' => $order->get_id(),
+				'old_status' => $old_status,
+				'new_status' => $status,
+			]);
+
+			return self::APPLIED;
+		}
+
+		/**
+		 * The payment's fees, once it is captured, and its gateway, as the order shows them.
+		 */
+		protected function sync_payment_details(WC_Order $order, array $payment): void
+		{
 			$changed = false;
+			$fees = $payment['fees'] ?? null;
 
-			if (array_key_exists('providerFee', $fee_breakdown)) {
-				$order->update_meta_data('_provider_fee', (float) $fee_breakdown['providerFee']);
-				$changed = true;
+			if (is_array($fees)) {
+				foreach (array('_provider_fee' => 'providerFee', '_app_fee' => 'appFee', '_net_amount' => 'net') as $meta_key => $field) {
+					if (is_string($fees[$field]['value'] ?? null)) {
+						$order->update_meta_data($meta_key, (float) $fees[$field]['value']);
+						$changed = true;
+					}
+				}
 			}
 
-			if (array_key_exists('appFee', $fee_breakdown)) {
-				$order->update_meta_data('_app_fee', (float) $fee_breakdown['appFee']);
-				$changed = true;
-			}
+			$gateway = $payment['gateway']['type'] ?? null;
 
-			if (array_key_exists('netAmount', $fee_breakdown)) {
-				$order->update_meta_data('_net_amount', (float) $fee_breakdown['netAmount']);
+			if (is_string($gateway) && $gateway !== '' && $gateway !== (string) $order->get_meta('_paymenthood_provider_name')) {
+				$order->update_meta_data('_paymenthood_provider_name', sanitize_text_field($gateway));
 				$changed = true;
 			}
 
@@ -3085,21 +4539,86 @@ function paymenthood_init_gateway_class()
 
 		protected function notify_admin_disputed_order(WC_Order $order): void
 		{
-			$order_id   = $order->get_id();
-			$order_link = admin_url('post.php?post=' . $order_id . '&action=edit');
-			$subject    = sprintf(
-				/* translators: 1: site name, 2: order number. */
-				__( '[%1$s] Payment dispute on order #%2$d', 'paymenthood' ),
-				get_bloginfo('name'),
-				$order_id
-			);
-			$message    = implode("\n\n", [
+			$order_id = $order->get_id();
+
+			$this->notify_admin(
+				$order,
 				sprintf(
-					/* translators: %d: order number. */
-					__( 'A chargeback or payment dispute has been filed for order #%d.', 'paymenthood' ),
+					/* translators: 1: site name, 2: order number. */
+					__( '[%1$s] Payment dispute on order #%2$d', 'paymenthood' ),
+					get_bloginfo('name'),
 					$order_id
 				),
-				__( 'Review this order immediately. If the goods have not yet been shipped, put the order on hold and do not fulfil it until the dispute is resolved.', 'paymenthood' ),
+				array(
+					sprintf(
+						/* translators: %d: order number. */
+						__( 'A chargeback or payment dispute has been filed for order #%d.', 'paymenthood' ),
+						$order_id
+					),
+					__( 'Review this order immediately. If the goods have not yet been shipped, put the order on hold and do not fulfil it until the dispute is resolved.', 'paymenthood' ),
+				),
+				'dispute'
+			);
+		}
+
+		/**
+		 * Money PaymentHood received for an order that ended unpaid here (cancelled, as an
+		 * unpaid order's hold time runs out, or failed): the order stays as it is, and its
+		 * note and a mail tell the admin, once, to refund the payment or restore the order.
+		 */
+		protected function flag_capture_of_ended_order(WC_Order $order, array $payment): string
+		{
+			$order_id = $order->get_id();
+			$captured_cents = $this->get_money_cents($payment['capturedAmount'] ?? null);
+			$captured = $captured_cents !== null && is_string($payment['capturedAmount']['currency'] ?? null)
+				? $this->format_cents($captured_cents) . ' ' . $payment['capturedAmount']['currency']
+				: '?';
+			$noted = $this->add_order_note_once($order, $payment['paymentId'], 'captured-after-end', sprintf(
+				/* translators: 1: the amount captured, with its currency, 2: the order's status. */
+				__( 'PaymentHood captured %1$s for this order, which is %2$s here: the money was received. Refund the payment in PaymentHood’s console, or restore the order.', 'paymenthood' ),
+				$captured,
+				$order->get_status()
+			));
+
+			if ($noted === self::NOTE_ADDED) {
+				$this->notify_admin(
+					$order,
+					sprintf(
+						/* translators: 1: site name, 2: order number. */
+						__( '[%1$s] Payment received for ended order #%2$d', 'paymenthood' ),
+						get_bloginfo('name'),
+						$order_id
+					),
+					array(
+						sprintf(
+							/* translators: 1: the amount captured, with its currency, 2: order number, 3: the order's status. */
+							__( 'PaymentHood captured %1$s for order #%2$d, which is %3$s in the store.', 'paymenthood' ),
+							$captured,
+							$order_id,
+							$order->get_status()
+						),
+						__( 'Refund the payment in PaymentHood’s console, or restore the order and fulfil it.', 'paymenthood' ),
+					),
+					'captured-after-end'
+				);
+			}
+
+			return $this->get_note_outcome($noted);
+		}
+
+		/**
+		 * Mails the store's admin of an order: what happened, then the order's link, its
+		 * customer and its total. A mail that could not be sent is logged so; the order's
+		 * note tells it all the same.
+		 *
+		 * @param string[] $lines What happened, and what to do.
+		 * @param string   $what  The mail's kind, as the log names it.
+		 */
+		protected function notify_admin(WC_Order $order, string $subject, array $lines, string $what): void
+		{
+			$order_id   = $order->get_id();
+			$order_link = admin_url('post.php?post=' . $order_id . '&action=edit');
+			$message    = implode("\n\n", array_merge($lines, [
 				/* translators: %s: admin order edit URL. */
 				sprintf( __( 'Order details: %s', 'paymenthood' ), $order_link ),
 				sprintf(
@@ -3114,15 +4633,28 @@ function paymenthood_init_gateway_class()
 					__( 'Order total: %s', 'paymenthood' ),
 					wp_strip_all_tags(wc_price($order->get_total()))
 				),
-			]);
+			]));
 
-			wp_mail(get_option('admin_email'), $subject, $message);
+			if (!wp_mail(get_option('admin_email'), $subject, $message)) {
+				$this->log('The mail to the admin could not be sent: the order\'s note tells it', 'error', [
+					'order_id' => $order_id,
+					'mail' => $what,
+				]);
 
-			$this->log('Admin notified of disputed order', 'warning', [
+				return;
+			}
+
+			$this->log('Admin mailed of the order', 'warning', [
 				'order_id' => $order_id,
+				'mail' => $what,
 			]);
 		}
 
+		/**
+		 * Refunds the order's payment through PaymentHood: its whole captured amount, the
+		 * one refund PaymentHood makes of a payment, which it never sends to the provider
+		 * twice: a try while another is on its way, or after it is done, is refused.
+		 */
 		public function process_refund($order_id, $amount = null, $reason = '')
 		{
 			$order = wc_get_order($order_id);
@@ -3131,25 +4663,86 @@ function paymenthood_init_gateway_class()
 				return new WP_Error('invalid_order', __( 'Invalid order ID.', 'paymenthood' ));
 			}
 
-			// PaymentHood only supports full-order refunds. Reject partial amounts.
-			$order_total = (float) $order->get_total();
-			$refund_amount = $amount !== null ? (float) $amount : $order_total;
+			// The admin's amount as written: PaymentHood refunds whole cents (9.999 is no amount)
+			$amount_cents = $amount !== null ? $this->parse_cents($amount) : null;
 
-			if (round($refund_amount, 2) !== round($order_total, 2)) {
+			if ($amount !== null && $amount_cents === null) {
+				return new WP_Error('refund_amount_invalid', __( 'PaymentHood refunds an amount of whole cents: enter it with two decimals at most.', 'paymenthood' ));
+			}
+
+			$payment_id = $this->get_order_binding($order)['payment_id'];
+
+			if ($payment_id === '') {
+				return new WP_Error('missing_payment_id', __( 'Payment ID not found.', 'paymenthood' ));
+			}
+
+			// The app the payment was made in, whatever mode the store is in now
+			$app = $this->get_order_app($order);
+
+			if ($app === null) {
 				return new WP_Error(
-					'partial_refund_not_supported',
-					sprintf(
-						/* translators: %s: full order total amount. */
-						__( 'PaymentHood only supports full refunds. To refund this order, enter the full amount of %s.', 'paymenthood' ),
-						html_entity_decode( wp_strip_all_tags( wc_price( $order_total ) ), ENT_QUOTES | ENT_HTML5 )
-					)
+					'paymenthood_not_connected',
+					__( 'This store is not connected to the PaymentHood app this order was paid through. Connect it again, or refund the payment in PaymentHood’s console.', 'paymenthood' )
 				);
 			}
 
-			$payment_id = $order->get_meta('_payment_service_payment_id');
+			// A refund takes back the capture the order was paid by, whole, as kept at its
+			// completion: a partial amount is refused here, before anything is asked
+			$kept = $this->get_kept_capture($order);
 
-			if (empty($payment_id)) {
-				return new WP_Error('missing_payment_id', __( 'Payment ID not found.', 'paymenthood' ));
+			if ($kept !== null && ($amount_cents ?? $kept['cents']) !== $kept['cents']) {
+				return $this->get_partial_refund_error($kept['cents']);
+			}
+
+			// The payment read from PaymentHood, to check it is this order's, captured as kept
+			$payment = $this->payment_service->get_payment($app['app_id'], $app['key'], $payment_id);
+			$unreachable = new WP_Error(
+				'paymenthood_unreachable',
+				__( 'PaymentHood could not tell the order’s payment just now. Try again in a moment.', 'paymenthood' )
+			);
+
+			if (is_wp_error($payment)) {
+				// A refusal PaymentHood made (an inactive project, say) is said in its own words
+				$problem = $this->get_problem($payment);
+
+				return $problem['status'] > 0 && $problem['status'] < 500 && $payment->get_error_code() !== 'paymenthood_unusable_answer'
+					? $this->get_refund_error($payment)
+					: $unreachable;
+			}
+
+			$captured = $payment['capturedAmount'] ?? null;
+
+			if (!$this->is_usable_payment($payment, $payment_id) || ($captured !== null && !$this->is_money($captured))) {
+				return $unreachable;
+			}
+
+			if ($payment['referenceId'] !== (string) $order->get_id()) {
+				$this->log('Refund not sent: the order\'s payment names another order', 'error', array('order_id' => $order_id));
+
+				return new WP_Error(
+					'paymenthood_payment_of_another_order',
+					__( 'The PaymentHood payment this order is bound to names another order, so nothing was refunded. Check the payment in PaymentHood’s console.', 'paymenthood' )
+				);
+			}
+
+			$captured_cents = $this->get_money_cents($captured);
+
+			if ($captured_cents === null || $captured['currency'] !== (string) $order->get_currency()) {
+				return new WP_Error('paymenthood_refund_paymentNotRefundable', $this->get_refund_messages()['paymentNotRefundable']);
+			}
+
+			if ($kept !== null && ($kept['cents'] !== $captured_cents || $kept['currency'] !== $captured['currency'])) {
+				$this->log('Refund not sent: PaymentHood\'s capture is not the one the order was paid by', 'error', array('order_id' => $order_id));
+
+				return new WP_Error(
+					'paymenthood_capture_changed',
+					__( 'PaymentHood’s captured amount of this order’s payment is not the one the order was paid by, so nothing was refunded. Check the payment in PaymentHood’s console.', 'paymenthood' )
+				);
+			}
+
+			// An order paid before its capture was kept: compared with PaymentHood's
+			if (($amount_cents ?? $captured_cents) !== $captured_cents) {
+				return $this->get_partial_refund_error($captured_cents);
 			}
 
 			// Prevent duplicate refund calls
@@ -3158,82 +4751,321 @@ function paymenthood_init_gateway_class()
 				return new WP_Error('refund_in_progress', __( 'Refund already in progress.', 'paymenthood' ));
 			}
 
+			// Each try has a reference of its own, so a refund that failed, or that a person
+			// rejected, leaves the order free for another one: PaymentHood refunds a payment
+			// once and whole, and refuses a try while another is on its way or done. A try
+			// whose outcome was not heard (no answer, a fault of PaymentHood's, or an answer
+			// that is not a refund of the capture with a status that goes with it) leaves its
+			// reference, with the reason it was sent with, to the next one: the same
+			// reference always carries the same request.
+			$reference_id = (string) $order->get_meta('_paymenthood_refund_reference');
+			$description = (string) $order->get_meta('_paymenthood_refund_reason');
+
+			if ($reference_id === '' || $description === '') {
+				try {
+					$reference_id = 'order-' . $order_id . '-refund-' . bin2hex(random_bytes(4));
+				} catch (\Throwable $e) {
+					return new WP_Error(
+						'refund_no_random_source',
+						__( 'The server could not make a secure random value, so nothing was refunded. Please try again.', 'paymenthood' )
+					);
+				}
+
+				$base_description = sprintf(
+					/* translators: %s: order number. */
+					__( 'Refund for order #%s issued from WooCommerce.', 'paymenthood' ),
+					$order_id
+				);
+				// PaymentHood keeps a reason of 500 characters at most
+				$description = mb_substr(trim((string) $reason) !== '' ? $base_description . ' ' . trim((string) $reason) : $base_description, 0, 500);
+
+				$order->update_meta_data('_paymenthood_refund_reference', $reference_id);
+				$order->update_meta_data('_paymenthood_refund_reason', $description);
+				$order->save_meta_data();
+			}
+
 			set_transient($lock_key, 1, 60);
 
 			$this->log('Starting refund process', 'info', [
 				'order_id' => $order_id,
 				'payment_id' => $payment_id,
-				'amount' => $amount,
-				'reason' => $reason
+				'environment' => $app['environment'],
 			]);
 
-			// Validate refund eligibility
-			$check_body = $this->payment_service->get_payment_by_id($this->app_id, $this->token, $payment_id);
-
-			if (is_wp_error($check_body)) {
-				delete_transient($lock_key);
-				return new WP_Error('refund_check_failed', __( 'Unable to verify refund eligibility.', 'paymenthood' ));
-			}
-
-			$can_refund = !empty($check_body['canRefund']);
-
-			$this->log('Refund eligibility check', 'info', [
-				'order_id'    => $order_id,
-				'payment_id'  => $payment_id,
-				'can_refund'  => $can_refund,
-				'check_body'  => $check_body,
-			]);
-
-			// Cache canRefund state for the admin info notice.
-			$order->update_meta_data('_paymenthood_can_refund', $can_refund ? '1' : '0');
-			$cached_provider = $this->extract_provider_name($check_body);
-			if ($cached_provider !== '') {
-				$order->update_meta_data('_paymenthood_provider_name', $cached_provider);
-			}
-			$order->save_meta_data();
-
-			$base_description = sprintf(
-				/* translators: %s: order number. */
-				__( 'Refund for order #%s issued from WooCommerce.', 'paymenthood' ),
-				$order_id
-			);
-			$description = trim($reason) !== ''
-				? $base_description . ' ' . trim($reason)
-				: $base_description;
-
-			if ($can_refund) {
-				// Provider supports a native refund — trigger it through the refund API.
-				$body = $this->payment_service->refund_payment($this->app_id, $this->token, $payment_id, $description);
-			} else {
-				// Provider does not support native refunds — mark the payment as refunded manually.
-				$body = $this->app_service->mark_as_refund($this->app_id, $this->token, $payment_id, $description);
-
-				if (!is_wp_error($body)) {
-					$order->update_meta_data('_paymenthood_manual_refund_required', '1');
-					$order->save_meta_data();
-				}
-			}
-
-			if (!$can_refund) {
-				$order->add_order_note(
-					'⚠️ ' . __( 'MANUAL REFUND REQUIRED: This payment provider does not support automatic refunds. No money has been returned to the customer automatically. You must manually transfer the refund amount to the customer’s bank account or original payment method.', 'paymenthood' ),
-					1 // visible to admin
-				);
-			}
-			$order->update_meta_data('_paymenthood_last_refund_time', current_time('mysql'));
-			$order->save();
-
-			$this->log('Refund API success', 'info', [
-				'order_id' => $order_id,
-				'payment_state' => $body['paymentState'] ?? null
-			]);
-
-			// Sync order status immediately
-			$this->update_order_status($order_id);
+			$result = $this->payment_service->create_refund($app['app_id'], $app['key'], $payment_id, array(
+				'referenceId' => $reference_id,
+				'reason' => $description,
+			));
 
 			delete_transient($lock_key);
 
-			return true;
+			$refund = is_wp_error($result) ? array() : $result['refund'];
+			$refund_status = is_wp_error($result) ? '' : $this->get_refund_answer_status($result['status'], $refund, $captured_cents, $captured['currency']);
+			$heard = is_wp_error($result)
+				? $this->get_problem($result)['status'] > 0 && $this->get_problem($result)['status'] < 500 && $result->get_error_code() !== 'paymenthood_unusable_answer'
+				: $refund_status !== '';
+
+			if ($heard) {
+				$order->delete_meta_data('_paymenthood_refund_reference');
+				$order->delete_meta_data('_paymenthood_refund_reason');
+				$order->save_meta_data();
+			}
+
+			if (is_wp_error($result)) {
+				// Refunded already, by an earlier try whose answer was lost, or in the console: a
+				// refund of the whole captured amount that went through is this one, and
+				// WooCommerce records it.
+				if ($this->get_problem($result)['code'] === 'alreadyRefunded') {
+					$whole = $this->find_whole_refund($app, $payment_id, $captured_cents, $captured['currency']);
+
+					if ($whole !== null) {
+						/* translators: 1: the amount PaymentHood refunded, with its currency, 2: PaymentHood refund ID. */
+						$this->add_refund_note($order, $payment_id, $whole, 'succeeded', __( 'Refunded %1$s through PaymentHood (refund %2$s).', 'paymenthood' ));
+
+						return true;
+					}
+				}
+
+				return $this->get_refund_error($result);
+			}
+
+			// An answer that is not a refund of the capture, with a status that goes with it,
+			// may have made one all the same: the next try sends the same
+			if ($refund_status === '') {
+				$this->log('Refund answered with no refund of the capture, or a status that does not go with its answer: the next try sends it again', 'warning', array(
+					'order_id' => $order_id,
+					'http_status' => $result['status'],
+				));
+
+				return new WP_Error(
+					'paymenthood_refund_unknown',
+					__( 'PaymentHood’s answer to the refund could not be read. Try again in a moment: the refund is made once, however often it is sent.', 'paymenthood' )
+				);
+			}
+
+			$this->log('Refund answered', 'info', [
+				'order_id' => $order_id,
+				'refund_id' => is_string($refund['refundId'] ?? null) ? $refund['refundId'] : '',
+				'reference_id' => $reference_id,
+				'refund_status' => $refund_status,
+				'http_status' => $result['status'],
+			]);
+
+			// The refund's name in its notes: its id, or the try's reference where the answer has none
+			$refund['refundId'] = is_string($refund['refundId'] ?? null) && $refund['refundId'] !== '' ? $refund['refundId'] : $reference_id;
+
+			switch ($refund_status) {
+				case 'succeeded':
+					/* translators: 1: the amount PaymentHood refunded, with its currency, 2: PaymentHood refund ID. */
+					$this->add_refund_note($order, $payment_id, $refund, 'succeeded', __( 'Refunded %1$s through PaymentHood (refund %2$s).', 'paymenthood' ));
+
+					return true;
+
+				case 'pending':
+					/* translators: 1: the amount PaymentHood refunds, with its currency, 2: PaymentHood refund ID. */
+					$this->add_refund_note($order, $payment_id, $refund, 'pending', __( 'Refund of %1$s sent through PaymentHood; its provider has not settled it yet (refund %2$s).', 'paymenthood' ));
+
+					return true;
+
+				case 'awaitingApproval':
+					// Above the shop's daily refund limits for its key: nothing moved yet, so
+					// WooCommerce records no refund. Once a person approves it, its event
+					// marks the order refunded.
+					/* translators: 1: the amount, with its currency, 2: PaymentHood refund ID. */
+					$this->add_refund_note($order, $payment_id, $refund, 'awaitingApproval', __( 'PaymentHood holds the refund of %1$s (refund %2$s) for a person’s approval in its console, as it is above the shop’s daily refund limits. Nothing is refunded yet.', 'paymenthood' ));
+
+					return new WP_Error(
+						'paymenthood_refund_awaiting_approval',
+						__( 'Nothing is refunded yet: the refund is above the shop’s daily refund limits, so it waits for a person’s approval on the Shops page of PaymentHood’s console. Once it is approved, the order shows the refund.', 'paymenthood' )
+					);
+
+				case 'rejected':
+					return new WP_Error(
+						'paymenthood_refund_rejected',
+						__( 'A person rejected this order’s refund in PaymentHood’s console, so nothing was refunded.', 'paymenthood' )
+					);
+
+				case 'unknown':
+					return new WP_Error('paymenthood_refund_outcome_unknown', $this->get_refund_messages()['refundOutcomeUnknown']);
+
+				default:
+					// failed: the try whose outcome was not heard did not go through; the next
+					// try has a reference of its own. Its reason is PaymentHood's to show, in
+					// its console.
+					return new WP_Error(
+						'paymenthood_refund_failed',
+						__( 'PaymentHood’s refund of this order did not go through. Refund the order again, or see the payment in PaymentHood’s console.', 'paymenthood' )
+					);
+			}
+		}
+
+		/**
+		 * The status of the refund PaymentHood answered, where the answer is one: a refund
+		 * of the whole capture, in its currency, with a status that goes with the answer's
+		 * HTTP status (201: succeeded or pending; 202: awaitingApproval; 200, the same
+		 * refund sent again: any status this version knows). '' for any other answer,
+		 * whose outcome is not known.
+		 *
+		 * @param mixed $refund
+		 */
+		protected function get_refund_answer_status(int $http_status, $refund, int $captured_cents, string $currency): string
+		{
+			$statuses = array(
+				201 => array('succeeded', 'pending'),
+				202 => array('awaitingApproval'),
+				200 => array('succeeded', 'pending', 'awaitingApproval', 'rejected', 'failed', 'unknown'),
+			);
+			$status = is_array($refund) && is_string($refund['status'] ?? null) ? $refund['status'] : '';
+
+			if (!in_array($status, $statuses[$http_status] ?? array(), true) || !$this->is_money($refund['amount'] ?? null)) {
+				return '';
+			}
+
+			return $this->get_money_cents($refund['amount']) === $captured_cents && $refund['amount']['currency'] === $currency ? $status : '';
+		}
+
+		/**
+		 * The partial amount's refusal, naming the whole captured amount to enter.
+		 */
+		protected function get_partial_refund_error(int $captured_cents): WP_Error
+		{
+			return new WP_Error(
+				'partial_refund_not_supported',
+				sprintf(
+					/* translators: %s: the payment's whole captured amount. */
+					__( 'PaymentHood only supports full refunds. To refund this order, enter the full amount of %s.', 'paymenthood' ),
+					html_entity_decode( wp_strip_all_tags( wc_price( $this->format_cents($captured_cents) ) ), ENT_QUOTES | ENT_HTML5 )
+				)
+			);
+		}
+
+		/**
+		 * The capture the order was paid by, as kept at its completion: its cents and its
+		 * currency; null for an order paid before it was kept, or not by a capture.
+		 *
+		 * @return array{cents: int, currency: string}|null
+		 */
+		protected function get_kept_capture(WC_Order $order): ?array
+		{
+			$cents = $this->parse_cents((string) $order->get_meta('_paymenthood_captured_amount'));
+			$currency = (string) $order->get_meta('_paymenthood_captured_currency');
+
+			return $cents !== null && preg_match('/^[A-Z]{3}$/D', $currency) === 1 ? array('cents' => $cents, 'currency' => $currency) : null;
+		}
+
+		/**
+		 * The order's note of a refund, once for each refund and status: what PaymentHood
+		 * refunds, as it answered, and the refund's id.
+		 *
+		 * @param string $format The note, with the amount (%1$s) and the refund's id (%2$s).
+		 */
+		protected function add_refund_note(WC_Order $order, string $payment_id, array $refund, string $status, string $format): void
+		{
+			$cents = $this->get_money_cents($refund['amount'] ?? null);
+			$amount = $cents !== null && is_string($refund['amount']['currency'] ?? null)
+				? $this->format_cents($cents) . ' ' . $refund['amount']['currency']
+				: '?';
+
+			$this->add_order_note_once($order, $payment_id, 'refund:' . $refund['refundId'] . ':' . $status, sprintf($format, $amount, $refund['refundId']));
+		}
+
+		/**
+		 * A refund of the payment that went through and took back exactly its whole captured
+		 * amount, in its currency, as PaymentHood lists the payment's refunds; null where
+		 * there is none.
+		 */
+		protected function find_whole_refund(array $app, string $payment_id, int $captured_cents, string $currency): ?array
+		{
+			$refunds = $this->payment_service->list_refunds($app['app_id'], $app['key'], $payment_id);
+
+			if (!is_array($refunds)) {
+				return null;
+			}
+
+			foreach ($refunds as $refund) {
+				if (
+					is_array($refund)
+					&& ($refund['status'] ?? null) === 'succeeded'
+					&& is_string($refund['refundId'] ?? null) && $refund['refundId'] !== ''
+					&& ($refund['amount']['currency'] ?? null) === $currency
+					&& $this->get_money_cents($refund['amount'] ?? null) === $captured_cents
+				) {
+					return $refund;
+				}
+			}
+
+			return null;
+		}
+
+		/**
+		 * What the admin is told of each refusal of a refund, by the problem's code.
+		 */
+		protected function get_refund_messages(): array
+		{
+			return array(
+				'alreadyRefunded' => __( 'PaymentHood shows this payment refunded already, or its refund on its way.', 'paymenthood' ),
+				'paymentNotRefundable' => __( 'PaymentHood refunds a captured payment alone, and this order’s payment is not captured.', 'paymenthood' ),
+				'refundOnItsWay' => __( 'A refund of this payment is on its way in PaymentHood already.', 'paymenthood' ),
+				'refundAwaitingApproval' => __( 'A refund of this payment already waits for a person’s approval on the Shops page of PaymentHood’s console.', 'paymenthood' ),
+				'refundOutcomeUnknown' => __( 'The outcome of this payment’s last refund was lost at its provider. Check the payment at the provider: if it was refunded there, a person records the refund in PaymentHood’s console.', 'paymenthood' ),
+				'referenceConflict' => __( 'PaymentHood holds another refund under this try’s reference. Refund the order again.', 'paymenthood' ),
+				'providerCapability' => __( 'The payment’s provider takes no refund through PaymentHood. Refund the customer at the provider, then use Mark as refund on the payment in PaymentHood’s console: the order follows by itself.', 'paymenthood' ),
+				'appInactive' => __( 'This store’s PaymentHood project is inactive (unpaid or closed), so its key takes no refund. Renew the project, or refund the payment in PaymentHood’s console.', 'paymenthood' ),
+				'forbidden' => __( 'This store’s key may not refund: turn on “Refund payments” for the store’s shop on the Shops page of PaymentHood’s console, then refund again.', 'paymenthood' ),
+			);
+		}
+
+		/**
+		 * A refused refund as the admin sees it, and WooCommerce records none: the plugin's
+		 * own words for a refusal it knows, and for another its HTTP status, its code and
+		 * its trace id, by which PaymentHood's support finds it. PaymentHood's own text is
+		 * never shown.
+		 */
+		protected function get_refund_error(WP_Error $error): WP_Error
+		{
+			$problem = $this->get_problem($error);
+			$code = $problem['code'] === '' && $problem['status'] === 403 ? 'forbidden' : $problem['code'];
+			$messages = $this->get_refund_messages();
+
+			if (isset($messages[$code])) {
+				return new WP_Error('paymenthood_refund_' . $code, $messages[$code]);
+			}
+
+			// The outcome was not heard: the next try sends the same refund again
+			if ($problem['status'] === 0) {
+				return new WP_Error(
+					'paymenthood_unreachable',
+					__( 'PaymentHood could not be reached. Try again in a moment: the refund is made once, however often it is sent.', 'paymenthood' )
+				);
+			}
+
+			$named = sprintf(
+				/* translators: 1: HTTP status code, 2: PaymentHood's code of the refusal, 3: PaymentHood's trace id. */
+				__( 'HTTP %1$d, code %2$s, trace %3$s', 'paymenthood' ),
+				$problem['status'],
+				$code !== '' ? $code : '-',
+				$problem['trace_id'] !== '' ? $problem['trace_id'] : '-'
+			);
+
+			if ($problem['status'] >= 500 || $error->get_error_code() === 'paymenthood_unusable_answer') {
+				return new WP_Error(
+					'paymenthood_refund_fault',
+					sprintf(
+						/* translators: %s: the HTTP status, code and trace id of PaymentHood's answer. */
+						__( 'PaymentHood could not answer the refund (%s). Try again in a moment: the refund is made once, however often it is sent.', 'paymenthood' ),
+						$named
+					)
+				);
+			}
+
+			return new WP_Error(
+				'paymenthood_refund_refused',
+				sprintf(
+					/* translators: %s: the HTTP status, code and trace id of PaymentHood's answer. */
+					__( 'PaymentHood did not refund the payment (%s).', 'paymenthood' ),
+					$named
+				)
+			);
 		}
 
 		/**

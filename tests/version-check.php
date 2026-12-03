@@ -45,6 +45,7 @@ $plugin    = file_get_contents("$root/paymenthood.php");
 $readme    = file_get_contents("$root/readme.txt");
 $changelog = file_get_contents("$root/changelog.txt");
 $guide     = file_get_contents("$root/README.md");
+$template  = file_get_contents("$root/languages/paymenthood.pot");
 
 section('One version');
 
@@ -55,8 +56,10 @@ $places = array(
     'PAYMENTHOOD_VERSION'                     => first_match("/define\\('PAYMENTHOOD_VERSION', '([^']+)'\\);/", $plugin),
     'readme.txt\'s Stable tag'                => first_match('/^Stable tag:\s*(\S+)\s*$/m', $readme),
     'readme.txt\'s latest changelog entry'    => first_match('/== Changelog ==\s+= (\S+) =/', $readme),
+    'readme.txt\'s latest upgrade notice'     => first_match('/== Upgrade Notice ==\s+= (\S+) =/', $readme),
     'changelog.txt\'s latest entry'           => first_match('/^\d{4}-\d{2}-\d{2} - version (\S+)\s*$/m', $changelog),
     'README.md\'s table'                      => first_match('/^\| Version \| (\S+) \|/m', $guide),
+    'the .pot\'s Project-Id-Version'          => first_match('/^"Project-Id-Version: PaymentHood (\S+)\\\\n"$/m', $template),
 );
 
 foreach ($places as $place => $found) {

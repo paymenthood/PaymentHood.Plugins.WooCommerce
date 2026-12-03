@@ -60,7 +60,7 @@ final class PaymentHood_Blocks extends AbstractPaymentMethodType
                 'description' => $settings['description'] ?? __( 'Pay securely using PaymentHood.', 'paymenthood' ),
                 'ariaLabel' => $settings['title'] ?? __( 'PaymentHood', 'paymenthood' ),
                 'logoUrl' => $this->get_logo_url(),
-                'isSandbox' => ($settings['testmode'] ?? 'yes') === 'yes',
+                'isSandbox' => $this->is_sandbox($settings),
                 'supportedMethods' => $this->gateway ? $this->gateway->get_supported_checkout_methods_for_display() : [],
             ]) . ';',
             'before'
@@ -77,9 +77,11 @@ final class PaymentHood_Blocks extends AbstractPaymentMethodType
             'description' => $settings['description'] ?? __( 'Pay securely using PaymentHood.', 'paymenthood' ),
             'ariaLabel' => $settings['title'] ?? __( 'PaymentHood', 'paymenthood' ),
             'logoUrl' => $this->get_logo_url(),
-            'isSandbox' => ($settings['testmode'] ?? 'yes') === 'yes',
+            'isSandbox' => $this->is_sandbox($settings),
             'supportedMethods' => $this->gateway ? $this->gateway->get_supported_checkout_methods_for_display() : [],
-            'supports' => ['products', 'subscriptions', 'default', 'virtual'],
+            // As the classic checkout offers it (the gateway supports products and refunds): no
+            // renewals of WooCommerce Subscriptions, so a subscription's cart is not offered it
+            'supports' => ['products', 'default', 'virtual'],
 
         ];
     }
@@ -93,6 +95,12 @@ final class PaymentHood_Blocks extends AbstractPaymentMethodType
             PAYMENTHOOD_VERSION,
             true
         );
+    }
+
+    // The badge as the classic checkout shows it: an order's by the app of its payment, a new order's by the store's mode
+    protected function is_sandbox(array $settings): bool
+    {
+        return $this->gateway ? $this->gateway->is_sandbox_checkout() : ($settings['testmode'] ?? 'yes') === 'yes';
     }
 
     // the logo drawn for a white ground, as the classic checkout's

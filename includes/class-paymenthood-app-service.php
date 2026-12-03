@@ -2,8 +2,15 @@
 
 defined( 'ABSPATH' ) || exit;
 
+/**
+ * PaymentHood's console API (https://console-api.paymenthood.com/api): the connect, each shop's event subscription, and
+ * the two anonymous reads the store's pages show gateways with.
+ */
 class PaymentHood_App_Service
 {
+    private const SANDBOX_KEY_PREFIX = 'ph_sandbox_';
+    private const LIVE_KEY_PREFIX = 'ph_live_';
+
     private string $base_url;
     private $logger;
 
@@ -14,17 +21,14 @@ class PaymentHood_App_Service
     }
 
     /**
-     * Completes a connect the store's admin started: trades the console's connection
-     * code, together with the secret behind this store's challenge, for the project
-     * and a key of each of its two apps.
+     * Completes a connect the store's admin started: trades the console's connection code, together with the secret
+     * behind this store's challenge, for the project and a merchant API v2 key of each of its two apps' shops.
      *
-     * Neither the code nor the secret nor anything of the answer's body is logged or
-     * put in an error message: the body holds the apps' keys. Every error message
-     * below is one of this plugin's own sentences.
+     * Neither the code nor the secret nor anything of the answer's body is logged or put in an error message: the body
+     * holds the apps' keys. Every error message below is one of this plugin's own sentences.
      *
-     * @return array|WP_Error What a connect stores, keyed as the settings are:
-     *                        project_id, project_name, and for sandbox_ and live_
-     *                        each app_id, token and webhook_signing_secret.
+     * @return array|WP_Error What a connect stores, keyed as the settings are: project_id, project_name, and for
+     *                        sandbox_ and live_ each app_id, token (the v2 key), shop_id and webhook_signing_secret.
      */
     public function connect_project(string $project_id, string $authorization_code, string $code_verifier)
     {
@@ -33,7 +37,7 @@ class PaymentHood_App_Service
         $response = wp_remote_post(
             $this->base_url . '/api/projects/' . rawurlencode($project_id) . '/connections',
             array(
-                'timeout' => 20,
+                'timeout' => PaymentHood_Payment_Service::TIMEOUT_SECONDS,
                 // The request carries a connection code and the answer carries keys:
                 // neither follows a redirect to wherever it points.
                 'redirection' => 0,
@@ -42,7 +46,11 @@ class PaymentHood_App_Service
                     'Content-Type' => 'application/json',
                     'Accept' => 'application/json',
                 ),
-                'body' => wp_json_encode(array('codeVerifier' => $code_verifier)),
+                // The keys of the merchant API v2, the one this version calls
+                'body' => wp_json_encode(array(
+                    'codeVerifier' => $code_verifier,
+                    'apiVersion' => 2,
+                )),
             )
         );
 
@@ -118,8 +126,9 @@ class PaymentHood_App_Service
     }
 
     /**
-     * Reads the answer of a connect, whole or not at all: the project that was asked
-     * for, and exactly one sandbox app and one live app, each with an id and a key.
+     * Reads the answer of a connect, whole or not at all: the project that was asked for, and exactly one sandbox app
+     * and one live app, each with its id, its shop's id, a merchant API v2 key of its own mode and its shop's signing
+     * secret. An answer of v1's tokens (no apiKey) is refused: v2 takes none of them.
      *
      * @param mixed $body The decoded answer.
      * @return array|null Null when anything is missing, doubled or of the wrong kind.
@@ -157,21 +166,28 @@ class PaymentHood_App_Service
             }
 
             $app_id = $this->read_connection_value($app['appId'] ?? null);
-            $token = $this->read_connection_value($app['authorizationCode'] ?? null);
-            $signing_secret = $app['webhookSigningSecret'] ?? '';
+            $shop_id = $this->read_connection_value($app['shopId'] ?? null);
+            $key = $this->read_connection_value($app['apiKey'] ?? null);
+            $signing_secret = $this->read_connection_value($app['webhookSigningSecret'] ?? null);
 
-            if ($app_id === '' || $token === '') {
-                return null;
-            }
+            // The key of the app's own mode: a live key is never stored as the sandbox app's, nor the other way.
+            $key_prefix = $app['isSandbox'] ? self::SANDBOX_KEY_PREFIX : self::LIVE_KEY_PREFIX;
 
-            // An app may come without a signing secret, but not with a broken one.
-            if ($signing_secret !== '' && $this->read_connection_value($signing_secret) === '') {
+            if (
+                $app_id === ''
+                || !preg_match('/^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/D', $shop_id)
+                || !str_starts_with($key, $key_prefix)
+                || !preg_match('/^[A-Za-z0-9_]+$/D', $key)
+                // Every event is checked against it: a shop without one could not be heard
+                || $signing_secret === ''
+            ) {
                 return null;
             }
 
             $environments[$environment] = true;
             $connection[$environment . '_app_id'] = $app_id;
-            $connection[$environment . '_token'] = $token;
+            $connection[$environment . '_token'] = $key;
+            $connection[$environment . '_shop_id'] = $shop_id;
             $connection[$environment . '_webhook_signing_secret'] = $signing_secret;
         }
 
@@ -183,9 +199,8 @@ class PaymentHood_App_Service
     }
 
     /**
-     * A value of a connect's answer as it will be stored: a string that WordPress's
-     * text sanitiser leaves untouched. Anything else reads as empty, so a key is
-     * never stored in another form than the one PaymentHood gave.
+     * A value of a connect's answer as it will be stored: a string that WordPress's text sanitiser leaves untouched.
+     * Anything else reads as empty, so a key is never stored in another form than the one PaymentHood gave.
      *
      * @param mixed $value
      */
@@ -199,9 +214,8 @@ class PaymentHood_App_Service
     }
 
     /**
-     * The exception name in one of PaymentHood's error answers, where there is one.
-     * It is the only part of an answer's body that is logged, and only when it
-     * reads as a name.
+     * The exception name in one of the console API's error answers, where there is one. It is the only part of an
+     * answer's body that is logged, and only when it reads as a name.
      *
      * @param mixed $body The decoded answer.
      */
@@ -214,46 +228,72 @@ class PaymentHood_App_Service
         return preg_match('/^[A-Za-z0-9_.]{1,200}$/D', $type_name) ? $type_name : '';
     }
 
-    public function set_payment_webhook(string $webhook_url, string $webhook_token, string $app_id, string $token)
+    /**
+     * Sets where a shop's events go: the store's webhook address, with the Authorization header PaymentHood sends
+     * there. The address and its header are set together, with the shop's own key (its "Set its webhook" scope, on by
+     * default).
+     *
+     * @return true|WP_Error
+     */
+    public function set_event_subscription(string $app_id, string $shop_id, string $key, string $webhook_url, string $webhook_token)
     {
-        $this->log('Start setting payment webhook in payment service. AppId: ' . $app_id, 'info');
+        return $this->put_event_subscription($app_id, $shop_id, $key, array(
+            'url' => $webhook_url,
+            'authorizationHeaderScheme' => 'Bearer',
+            'authorizationHeaderParameter' => $webhook_token,
+        ));
+    }
 
-        $payload = array(
-            'paymentWebhookUrl' => array(
-                'value' => $webhook_url,
-            ),
-            'webhookAuthorizationHeaderScheme' => array(
-                'value' => 'Bearer',
-            ),
-            'webhookAuthorizationHeaderParameter' => array(
-                'value' => $webhook_token,
-            ),
-        );
+    /**
+     * Ends a shop's events: no address, and with it no header. A store that disconnects
+     * does so first, while it still holds the shop's key, so no event goes on to an
+     * address that refuses it.
+     *
+     * @return true|WP_Error
+     */
+    public function end_event_subscription(string $app_id, string $shop_id, string $key)
+    {
+        return $this->put_event_subscription($app_id, $shop_id, $key, array('url' => null));
+    }
+
+    /**
+     * A shop's subscription set whole, with the shop's own key.
+     *
+     * @return true|WP_Error
+     */
+    private function put_event_subscription(string $app_id, string $shop_id, string $key, array $subscription)
+    {
+        $this->log('Start setting the event subscription. AppId: ' . $app_id . ', ShopId: ' . $shop_id, 'info', array(
+            'ends_events' => $subscription['url'] === null,
+        ));
 
         $response = wp_remote_request(
-            $this->base_url . '/api/apps/' . rawurlencode($app_id),
+            $this->base_url . '/api/apps/' . rawurlencode($app_id) . '/shops/' . rawurlencode($shop_id) . '/event-subscription',
             array(
-                'method' => 'PATCH',
+                'method' => 'PUT',
+                'timeout' => PaymentHood_Payment_Service::TIMEOUT_SECONDS,
+                // The request carries the key and the webhook token: it follows no redirect.
+                'redirection' => 0,
                 'headers' => array(
+                    'Authorization' => 'Bearer ' . $key,
                     'Content-Type' => 'application/json',
-                    'Authorization' => 'Bearer ' . $token,
+                    'Accept' => 'application/json',
                 ),
-                'body' => wp_json_encode($payload),
-                'timeout' => 20,
+                'body' => wp_json_encode($subscription),
             )
         );
 
         $status_code = wp_remote_retrieve_response_code($response);
-        $body = wp_remote_retrieve_body($response);
 
         if (is_wp_error($response) || $status_code !== 200) {
             // The answer's body stays out of the log and out of the error. This request
-            // carried the app's key and its webhook token, and what an error answer
+            // carried the shop's key and its webhook token, and what an error answer
             // repeats of them is not this plugin's to know.
-            $this->log('Error in setting webhook URL', 'error', array(
+            $this->log('Error in setting the event subscription', 'error', array(
                 'app_id' => $app_id,
+                'shop_id' => $shop_id,
                 'status_code' => $status_code,
-                'error_type' => $this->get_error_type_name(json_decode((string) $body, true)),
+                'error_type' => is_wp_error($response) ? '' : $this->get_error_type_name(json_decode((string) wp_remote_retrieve_body($response), true)),
                 'error' => is_wp_error($response) ? $response->get_error_message() : '',
             ));
 
@@ -262,7 +302,7 @@ class PaymentHood_App_Service
             }
 
             return new WP_Error(
-                'error_setting_webhook_url',
+                'error_setting_event_subscription',
                 sprintf(
                     /* translators: %d: HTTP status code. */
                     __( 'PaymentHood did not save the webhook address (HTTP %d).', 'paymenthood' ),
@@ -271,132 +311,9 @@ class PaymentHood_App_Service
             );
         }
 
-        $this->log('Webhook token set in payment service. AppId: ' . $app_id, 'info');
+        $this->log('Event subscription set. AppId: ' . $app_id, 'info');
 
         return true;
-    }
-
-    public function get_supported_checkout_methods(string $app_id, string $token, string $hosted_page_id, bool $is_sandbox)
-    {
-        $environment = $is_sandbox ? 'sandbox' : 'live';
-
-        if ($app_id === '' || $token === '' || $hosted_page_id === '') {
-            return array();
-        }
-
-        $cache_key = 'paymenthood_checkout_methods_' . md5($app_id . '|' . $hosted_page_id . '|' . ($is_sandbox ? 'sandbox' : 'live'));
-        $cached = get_transient($cache_key);
-
-        if (is_array($cached)) {
-            $this->log('Returning cached checkout methods', 'info', array(
-                'environment' => $environment,
-                'hosted_page_id' => $hosted_page_id,
-                'methods_count' => count($cached),
-                'cache_key' => $cache_key,
-            ));
-
-            return $cached;
-        }
-
-        $request_url = $this->base_url . '/api/apps/' . rawurlencode($app_id) . '/hosted-page/' . rawurlencode($hosted_page_id) . '/payment-checkout-methods';
-
-        $this->log('Requesting checkout methods from PaymentHood API', 'info', array(
-            'environment' => $environment,
-            'app_id' => $app_id,
-            'hosted_page_id' => $hosted_page_id,
-            'request_url' => $request_url,
-        ));
-
-        $response = wp_remote_get(
-            $request_url,
-            array(
-                'timeout' => 20,
-                'headers' => array(
-                    'Authorization' => 'Bearer ' . $token,
-                ),
-            )
-        );
-
-        $status_code = wp_remote_retrieve_response_code($response);
-        $raw_body = wp_remote_retrieve_body($response);
-        $body = json_decode($raw_body, true);
-
-        $this->log('Checkout methods API response received', 'info', array(
-            'environment' => $environment,
-            'app_id' => $app_id,
-            'hosted_page_id' => $hosted_page_id,
-            'status_code' => $status_code,
-            'body' => $raw_body,
-        ));
-
-        if (is_wp_error($response) || $status_code !== 200 || !is_array($body)) {
-            $this->log('Error fetching checkout methods', 'error', array(
-                'environment' => $environment,
-                'app_id' => $app_id,
-                'hosted_page_id' => $hosted_page_id,
-                'status_code' => $status_code,
-                'body' => $body,
-            ));
-
-            return array();
-        }
-
-        $methods = array();
-
-        foreach ($body as $group) {
-            $checkout_method = $group['checkoutMethod'] ?? '';
-
-            if ($checkout_method === 'CreditCard') {
-                $methods[] = array(
-                    'type' => 'credit_card',
-                    'label' => 'Credit card',
-                    'icon_light' => '',
-                    'icon_dark' => '',
-                );
-                continue;
-            }
-
-            if ($checkout_method !== 'ProviderHostedPage' || empty($group['paymentCheckoutMethodItems']) || !is_array($group['paymentCheckoutMethodItems'])) {
-                continue;
-            }
-
-            foreach ($group['paymentCheckoutMethodItems'] as $item) {
-                $provider = $item['paymentProfile']['paymentProvider'] ?? array();
-                $provider_name = $provider['provider'] ?? '';
-                $icon_light = $provider['iconUri1'] ?? '';
-                $icon_dark = $provider['iconUri2'] ?? '';
-
-                if ($provider_name === '' || ($icon_light === '' && $icon_dark === '')) {
-                    continue;
-                }
-
-                $methods[] = array(
-                    'type' => 'provider_hosted_page',
-                    'label' => $provider_name,
-                    'icon_light' => $icon_light,
-                    'icon_dark' => $icon_dark,
-                );
-            }
-        }
-
-        $methods = $this->deduplicate_checkout_methods($methods);
-        set_transient($cache_key, $methods, 15 * MINUTE_IN_SECONDS);
-
-        $this->log('Checkout methods normalized', 'info', array(
-            'environment' => $environment,
-            'hosted_page_id' => $hosted_page_id,
-            'methods_count' => count($methods),
-            'methods' => $methods,
-        ));
-
-        $this->log('Checkout methods loaded successfully', 'info', array(
-            'environment' => $environment,
-            'hosted_page_id' => $hosted_page_id,
-            'methods_count' => count($methods),
-            'cache_key' => $cache_key,
-        ));
-
-        return $methods;
     }
 
     /**
@@ -427,21 +344,22 @@ class PaymentHood_App_Service
 
         $request_url = $this->base_url . '/api/apps/providers';
 
+        // Anonymous: it lists what PaymentHood offers, and takes no key
         $response = wp_remote_get(
             $request_url,
             array(
-                'timeout' => 15,
+                'timeout' => PaymentHood_Payment_Service::TIMEOUT_SECONDS,
+                'redirection' => 0,
             )
         );
 
         $status_code = wp_remote_retrieve_response_code($response);
-        $raw_body = wp_remote_retrieve_body($response);
-        $body = json_decode($raw_body, true);
+        $body = json_decode(wp_remote_retrieve_body($response), true);
 
         if (is_wp_error($response) || $status_code !== 200 || !is_array($body)) {
             $this->log('Error fetching providers list', 'error', array(
                 'status_code' => $status_code,
-                'body' => $raw_body,
+                'error' => is_wp_error($response) ? $response->get_error_message() : '',
             ));
 
             return array();
@@ -492,13 +410,15 @@ class PaymentHood_App_Service
      * Filters to CreditCard and ProviderHostedPage groups only.
      * Result is cached for 15 minutes.
      *
+     * The console answers it to anyone, so no key is sent. It stays where the merchant API v2's list of gateways
+     * (GET /v2/apps/{appId}/payment-profiles) falls short: that one has neither the providers' icons nor the card group.
+     *
      * @param string $app_id App ID.
-     * @param string $token  Bearer token for this app.
      * @return array Normalized method entries.
      */
-    public function get_payment_profiles_checkout_methods(string $app_id, string $token): array
+    public function get_payment_profiles_checkout_methods(string $app_id): array
     {
-        if ($app_id === '' || $token === '') {
+        if ($app_id === '') {
             return array();
         }
 
@@ -514,28 +434,19 @@ class PaymentHood_App_Service
         $response = wp_remote_get(
             $request_url,
             array(
-                'timeout' => 20,
-                'headers' => array(
-                    'Authorization' => 'Bearer ' . $token,
-                ),
+                'timeout' => PaymentHood_Payment_Service::TIMEOUT_SECONDS,
+                'redirection' => 0,
             )
         );
 
         $status_code = wp_remote_retrieve_response_code($response);
-        $raw_body    = wp_remote_retrieve_body($response);
-        $body        = json_decode($raw_body, true);
-        $error_code  = is_wp_error($response) ? $response->get_error_code() : '';
-        $error_message = is_wp_error($response) ? $response->get_error_message() : '';
-        $error_data = is_wp_error($response) ? $response->get_error_data() : null;
+        $body        = json_decode(wp_remote_retrieve_body($response), true);
 
         if (is_wp_error($response) || $status_code !== 200 || !is_array($body)) {
             $this->log('Error fetching payment profile checkout methods', 'error', array(
                 'app_id'      => $app_id,
                 'status_code' => $status_code,
-                'body'        => $raw_body,
-                'wp_error_code' => $error_code,
-                'wp_error_message' => $error_message,
-                'wp_error_data' => $error_data,
+                'error'       => is_wp_error($response) ? $response->get_error_message() : '',
             ));
 
             return array();
@@ -582,101 +493,6 @@ class PaymentHood_App_Service
         $methods = $this->deduplicate_checkout_methods($methods);
         set_transient($cache_key, $methods, 15 * MINUTE_IN_SECONDS);
         return $methods;
-    }
-
-    /**
-     * Fetch details for a single app from GET /api/apps/{appId}.
-     * Cached for 5 minutes. Returns an empty array on failure.
-     *
-     * @param string $app_id App ID.
-     * @param string $token  Bearer token for this app.
-     * @return array
-     */
-    public function get_app_details(string $app_id, string $token): array
-    {
-        if ($app_id === '' || $token === '') {
-            return array();
-        }
-
-        $request_url = $this->base_url . '/api/apps/' . rawurlencode($app_id);
-
-        $this->log('Requesting app details from PaymentHood API', 'info', array(
-            'app_id'      => $app_id,
-            'request_url' => $request_url,
-        ));
-
-        $response    = wp_remote_get(
-            $request_url,
-            array(
-                'timeout' => 15,
-                'headers' => array(
-                    'Authorization' => 'Bearer ' . $token,
-                ),
-            )
-        );
-
-        $status_code = wp_remote_retrieve_response_code($response);
-        $raw_body    = wp_remote_retrieve_body($response);
-        $body        = json_decode($raw_body, true);
-
-        if (is_wp_error($response) || $status_code !== 200 || !is_array($body)) {
-            $this->log('Error fetching app details', 'error', array(
-                'app_id'      => $app_id,
-                'status_code' => $status_code,
-                'body'        => $raw_body,
-            ));
-            return array();
-        }
-
-        $this->log('App details fetched successfully', 'info', array(
-            'app_id'             => $app_id,
-            'is_setup_completed' => $body['isSetupCompleted'] ?? null,
-        ));
-
-        return $body;
-    }
-
-    public function mark_as_refund(string $app_id, string $token, string $payment_id, string $description)
-    {
-        $url = $this->base_url . '/api/apps/' . rawurlencode($app_id) . '/payments/' . rawurlencode($payment_id) . '/mark-as-refund'
-            . '?description=' . rawurlencode($description);
-
-        $this->log('Mark-as-refund API request', 'info', array(
-            'url'         => $url,
-            'payment_id'  => $payment_id,
-            'app_id'      => $app_id,
-            'description' => $description,
-        ));
-
-        $response = wp_remote_post(
-            $url,
-            array(
-                'timeout' => 30,
-                'headers' => array(
-                    'Authorization' => 'Bearer ' . $token,
-                    'Content-Type'  => 'application/json',
-                ),
-            )
-        );
-
-        $status_code = wp_remote_retrieve_response_code($response);
-        $body        = json_decode(wp_remote_retrieve_body($response), true);
-
-        if (is_wp_error($response) || $status_code !== 200) {
-            $this->log('Mark-as-refund API error', 'error', array(
-                'payment_id'  => $payment_id,
-                'status_code' => $status_code,
-                'body'        => $body,
-            ));
-
-            if (is_wp_error($response)) {
-                return $response;
-            }
-
-            return new WP_Error('mark_as_refund_failed', is_array($body) ? wp_json_encode($body) : (string) $body);
-        }
-
-        return $body;
     }
 
     private function log(string $message, string $level = 'info', array $context = array()): void
