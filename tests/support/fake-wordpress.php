@@ -447,6 +447,12 @@ namespace {
         return array_merge($defaults, (array) $args);
     }
 
+    // No object cache here: the options are read as stored
+    function wp_cache_delete($key, $group = '')
+    {
+        return true;
+    }
+
     function get_option($name, $default = false)
     {
         return array_key_exists($name, World::$options) ? World::$options[$name] : $default;

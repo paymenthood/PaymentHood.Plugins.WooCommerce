@@ -4,7 +4,7 @@ Tags: payment, woocommerce, payment gateway, checkout, paymenthood
 Requires at least: 6.0
 Tested up to: 7.0
 Requires PHP: 8.0
-Stable tag: 1.2.1
+Stable tag: 1.2.2
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -58,7 +58,7 @@ Open the PaymentHood settings and press **Connect to PaymentHood**. Only a store
 
 = How do I connect the store to another project, or disconnect it? =
 
-Press **Connect to another project** in the PaymentHood settings and choose the project on the console. It replaces the project the store was connected to. Press **Disconnect** to remove the project and its keys from the store. PaymentHood then takes no payments in this store until you connect it again.
+Press **Connect to another project** in the PaymentHood settings and choose the project on the console. It replaces the project the store was connected to, and retires the keys of the connection it replaced. Press **Disconnect** to retire the store's keys at PaymentHood and remove the project and its keys from the store. Where PaymentHood does not confirm a key retired, the settings page says so: if it is still active, revoke it in the PaymentHood console, on its shop's page. PaymentHood then takes no payments in this store until you connect it again.
 
 = How does the store know that a webhook comes from PaymentHood? =
 
@@ -99,6 +99,10 @@ By using this plugin you agree to PaymentHood's Terms of Service and Privacy Pol
 3. Admin order detail with PaymentHood payment ID and refund notices.
 
 == Changelog ==
+
+= 1.2.2 =
+* Disconnect retires each of the store's two keys at PaymentHood, after ending its shop's events, so the keys the store forgets work nowhere. Where PaymentHood can't be reached, or does not confirm it, the store is disconnected all the same, and the settings page tells you to revoke the key in the PaymentHood console if it is still active, with a link to its shop's page; a shop's events not confirmed stopped are named apart. A connection another admin saved meanwhile is kept. A connect to another project, or to the same one again, retires the keys of the connection it replaced in the same way, once the new connection is saved: a connect that fails leaves the old one working.
+* Connecting to a closed project now says the project is closed, as PaymentHood names the error, where it said only that the connection could not be completed.
 
 = 1.2.1 =
 * An order whose payment had ended unpaid, been refunded or been disputed could be completed without payment when the customer tried the checkout again. The checkout now reads the payment and acts on it: an ended payment cancels a pending order, and a failed one stays failed.
@@ -144,6 +148,9 @@ By using this plugin you agree to PaymentHood's Terms of Service and Privacy Pol
 For the full version history, see changelog.txt.
 
 == Upgrade Notice ==
+
+= 1.2.2 =
+Disconnect, and a connect to another project, retire the store's old keys at PaymentHood, and tell you of a key they could not retire, to revoke in the console.
 
 = 1.2.1 =
 Fixes an order that could be completed without payment when its customer retried the checkout. An order whose payment was refunded, disputed or held before it was marked paid is now cancelled, or kept on hold until its payment is ready to ship.

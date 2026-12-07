@@ -5,7 +5,7 @@
 #, fuzzy
 msgid ""
 msgstr ""
-"Project-Id-Version: PaymentHood 1.2.1\n"
+"Project-Id-Version: PaymentHood 1.2.2\n"
 "Report-Msgid-Bugs-To: https://www.paymenthood.com\n"
 "POT-Creation-Date: 2024-01-01T00:00:00+00:00\n"
 "MIME-Version: 1.0\n"
@@ -205,4 +205,20 @@ msgstr ""
 
 #: paymenthood.php:5269
 msgid "Nothing is refunded yet: the refund is above the shop’s daily refund limits, so it waits for a person’s approval on the Shops page of PaymentHood’s console. Once it is approved and its provider completes the refund, the order is marked refunded, or cancelled if it was never marked paid."
+msgstr ""
+
+#: paymenthood.php:957
+msgid "The store was connected again while it was being disconnected, so that newer connection was kept."
+msgstr ""
+
+#. translators: 1: the app's environment label (Live or Sandbox); 2: the address of the app's shop's page in the PaymentHood console.
+#: paymenthood.php:977
+#, php-format
+msgid "PaymentHood could not confirm that the store’s key of the %1$s app was retired; if it is still active, revoke it in the PaymentHood console, <a href=\"%2$s\" target=\"_blank\" rel=\"noopener noreferrer\">on its shop’s page</a>."
+msgstr ""
+
+#. translators: 1: the app's environment label (Live or Sandbox); 2: the address of the app's shop's page in the PaymentHood console.
+#: paymenthood.php:974
+#, php-format
+msgid "PaymentHood could not confirm that the store’s events of the %1$s app were stopped, so it may still send them; stop them in the PaymentHood console, <a href=\"%2$s\" target=\"_blank\" rel=\"noopener noreferrer\">on its shop’s page</a>."
 msgstr ""

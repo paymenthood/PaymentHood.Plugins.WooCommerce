@@ -3,7 +3,7 @@
  * Plugin Name:          PaymentHood
  * Plugin URI:           https://www.paymenthood.com/integrations/woocommerce/
  * Description:          Accept payments via PaymentHood — a flexible, multi-provider payment gateway for WooCommerce.
- * Version:              1.2.1
+ * Version:              1.2.2
  * Author:               OmegaHood LLC
  * Author URI:           https://www.paymenthood.com/about/
  * Developer:            OmegaHood LLC
@@ -27,7 +27,7 @@ defined( 'ABSPATH' ) || exit;
 // The plugin's version, as the header above says. Every stylesheet, script and image the plugin serves carries it
 // (?ver=), so shops and their caches take the new files with the release that brings them. Raise it with the header,
 // readme.txt's Stable tag and both changelogs: tests/version-check.php fails when they differ.
-define('PAYMENTHOOD_VERSION', '1.2.1');
+define('PAYMENTHOOD_VERSION', '1.2.2');
 define('PAYMENTHOOD_PLUGIN_FILE', __FILE__);
 
 // The address of one of the plugin's files with its version, for an image: WordPress adds the version only to the
@@ -949,6 +949,43 @@ function paymenthood_init_gateway_class()
 				?>
 				<div class="notice notice-info is-dismissible">
 					<p><strong>PaymentHood:</strong> <?php esc_html_e( 'Connecting was cancelled. Nothing was changed.', 'paymenthood' ); ?></p>
+				</div>
+				<?php
+			} elseif ($setup_result === 'superseded') {
+				?>
+				<div class="notice notice-info is-dismissible">
+					<p><strong>PaymentHood:</strong> <?php esc_html_e( 'The store was connected again while it was being disconnected, so that newer connection was kept.', 'paymenthood' ); ?></p>
+				</div>
+				<?php
+			}
+
+			// What this admin's last disconnect or connect could not confirm, once
+			foreach ($this->take_kept_keys(get_current_user_id()) as $kept_key) {
+				$app_id = (string) ($kept_key['app_id'] ?? '');
+				$shop_id = (string) ($kept_key['shop_id'] ?? '');
+				$label = !empty($kept_key['live']) ? __( 'Live', 'paymenthood' ) : __( 'Sandbox', 'paymenthood' );
+
+				// The shop's page where both ids are known; else the console's apps, never a page of none
+				$shop_url = $app_id !== '' && $shop_id !== ''
+					? rtrim($this->paymenthood_panel_url, '/') . '/apps/' . rawurlencode($app_id) . '/shops/' . rawurlencode($shop_id)
+					: rtrim($this->paymenthood_panel_url, '/') . '/apps';
+				if (($kept_key['kind'] ?? 'key') === 'events') {
+					/* translators: 1: the app's environment label (Live or Sandbox); 2: the address of the app's shop's page in the PaymentHood console. */
+					$words = __( 'PaymentHood could not confirm that the store’s events of the %1$s app were stopped, so it may still send them; stop them in the PaymentHood console, <a href="%2$s" target="_blank" rel="noopener noreferrer">on its shop’s page</a>.', 'paymenthood' );
+				} else {
+					/* translators: 1: the app's environment label (Live or Sandbox); 2: the address of the app's shop's page in the PaymentHood console. */
+					$words = __( 'PaymentHood could not confirm that the store’s key of the %1$s app was retired; if it is still active, revoke it in the PaymentHood console, <a href="%2$s" target="_blank" rel="noopener noreferrer">on its shop’s page</a>.', 'paymenthood' );
+				}
+				?>
+				<div class="notice notice-warning">
+					<p><strong>PaymentHood:</strong>
+						<?php
+						echo wp_kses(
+							sprintf($words, esc_html($label), esc_url($shop_url)),
+							array( 'a' => array( 'href' => array(), 'target' => array(), 'rel' => array() ) )
+						);
+						?>
+					</p>
 				</div>
 				<?php
 			}
@@ -2742,6 +2779,112 @@ function paymenthood_init_gateway_class()
 		}
 
 		/**
+		 * Retires at PaymentHood the connection a disconnect forgets, or a connect replaced
+		 * ($replacing, the new connection, stored): for each v2 key the settings hold, in
+		 * either slot, its shop's events end first with that key, so none goes on to an
+		 * address that would refuse it, unless the new connection keeps that shop and sets
+		 * its subscription again (ending it would drop the events in between); then the key
+		 * retires itself, unless it is the key the new connection keeps. Every key's form is
+		 * read before any call. Best effort: the disconnect or the connect goes on.
+		 *
+		 * @return array<int, array{kind: string, live: bool, app_id: string, shop_id: string}> What is not
+		 *         confirmed: a shop's events not ended ('events'), a key not retired ('key').
+		 */
+		protected function retire_connection_keys(array $settings, array $replacing = array()): array
+		{
+			$retiring = array();
+
+			foreach (array('sandbox', 'live') as $environment) {
+				$key = (string) ($settings[$environment . '_token'] ?? '');
+
+				if (PaymentHood_Payment_Service::is_v2_key($key) && $key !== ($replacing[$environment . '_token'] ?? null)) {
+					$retiring[$environment] = $key;
+				}
+			}
+
+			$unconfirmed = array();
+
+			foreach ($retiring as $environment => $key) {
+				$app_id = (string) ($settings[$environment . '_app_id'] ?? '');
+				$shop_id = (string) ($settings[$environment . '_shop_id'] ?? '');
+
+				// A key's mode is its own, whatever slot it sits in
+				$of_key = array(
+					'live' => str_starts_with($key, 'ph_live_'),
+					'app_id' => $app_id,
+					'shop_id' => $shop_id,
+				);
+				$is_kept_shop = $app_id !== '' && $app_id === ($replacing[$environment . '_app_id'] ?? null)
+					&& $shop_id === ($replacing[$environment . '_shop_id'] ?? null);
+
+				if (!$is_kept_shop) {
+					if ($app_id === '' || $shop_id === '') {
+						$this->log('Shop events not ended at PaymentHood', 'warning', array(
+							'app_id' => $app_id,
+							'reason' => $app_id === '' ? 'no_app_id' : 'no_shop_id',
+						));
+						$unconfirmed[] = array('kind' => 'events') + $of_key;
+					} elseif ($this->app_service->end_event_subscription($app_id, $shop_id, $key) !== true) {
+						$unconfirmed[] = array('kind' => 'events') + $of_key;
+					}
+				}
+
+				if ($this->app_service->retire_key($app_id, $key) !== true) {
+					$unconfirmed[] = array('kind' => 'key') + $of_key;
+				}
+			}
+
+			return $unconfirmed;
+		}
+
+		/**
+		 * Keeps what an admin's disconnect or connect could not confirm for the settings page
+		 * they come back to, for them alone, beside what was kept before: a later request
+		 * that finds nothing to retire never erases a warning still to be shown.
+		 */
+		protected function keep_unretired_keys(int $user_id, array $kept_keys): void
+		{
+			if ($kept_keys === array()) {
+				return;
+			}
+
+			$key = $this->get_kept_keys_key($user_id);
+			$kept = get_transient($key);
+			$merged = array();
+
+			foreach (array_merge(is_array($kept) ? $kept : array(), $kept_keys) as $entry) {
+				if (is_array($entry)) {
+					$merged[md5((string) wp_json_encode($entry))] = $entry;
+				}
+			}
+
+			set_transient($key, array_values($merged), 15 * MINUTE_IN_SECONDS);
+		}
+
+		/**
+		 * Where a disconnect or a connect keeps, for the admin who made it, the keys
+		 * PaymentHood could not retire: their apps and shops, never a key.
+		 */
+		protected function get_kept_keys_key(int $user_id): string
+		{
+			return 'paymenthood_kept_keys_' . $user_id;
+		}
+
+		/**
+		 * What the admin's last disconnects and connects could not confirm, each told once.
+		 *
+		 * @return array<int, array{kind: string, live: bool, app_id: string, shop_id: string}>
+		 */
+		protected function take_kept_keys(int $user_id): array
+		{
+			$key = $this->get_kept_keys_key($user_id);
+			$kept_keys = get_transient($key);
+			delete_transient($key);
+
+			return is_array($kept_keys) ? array_values(array_filter($kept_keys, 'is_array')) : array();
+		}
+
+		/**
 		 * Keeps the connect an admin just started: its state, its code verifier, who
 		 * started it and when.
 		 *
@@ -3117,6 +3260,11 @@ function paymenthood_init_gateway_class()
 				exit;
 			}
 
+			// The connection this one replaces, as it is stored now, with no call before the
+			// store: it is retired once the new one is stored, so a connect that fails before
+			// that leaves it working
+			$replaced = $settings;
+
 			// The project, both apps with their keys, shops and signing secrets, and the
 			// webhook tokens go in together, in one write, in place of everything of the
 			// connection before. Nothing was written before this line.
@@ -3149,6 +3297,11 @@ function paymenthood_init_gateway_class()
 				'replaced_previous' => $replaced_previous,
 			));
 			$this->flush_checkout_methods_cache($previous_sandbox_app_id, $previous_live_app_id);
+
+			// Then the connection it replaced is retired at PaymentHood, before the new shops are
+			// subscribed: its shops' events end and its keys retire themselves, whatever comes of
+			// it, as the new connection goes on.
+			$this->keep_unretired_keys($user_id, $this->retire_connection_keys($replaced, $connection));
 
 			// Each app's shop posts its events to the store's webhook address, with that
 			// app's webhook token as their Bearer token.
@@ -3223,9 +3376,11 @@ function paymenthood_init_gateway_class()
 		}
 
 		/**
-		 * Disconnects the store: removes the project, both apps' ids, keys and shops,
-		 * their webhook signing secrets and the webhook tokens made for them. The store
-		 * then takes no PaymentHood payments until it is connected again.
+		 * Disconnects the store: retires each app's key at PaymentHood, then removes the
+		 * project, both apps' ids, keys and shops, their webhook signing secrets and the
+		 * webhook tokens made for them. The store then takes no PaymentHood payments until
+		 * it is connected again. A key PaymentHood could not retire is forgotten all the
+		 * same, and the admin is told to revoke it in the console.
 		 */
 		public function disconnect_handler()
 		{
@@ -3243,22 +3398,29 @@ function paymenthood_init_gateway_class()
 			$project = $this->get_connected_project($settings);
 			$sandbox_app_id = (string) ($settings['sandbox_app_id'] ?? '');
 			$live_app_id = (string) ($settings['live_app_id'] ?? '');
-			$remaining_settings = array_diff_key($settings, $connection_keys);
 
-			// Each shop's events end first, while the store still holds its key: none goes on
-			// to an address that would refuse it. Best effort: a refusal is logged, and the
-			// store is disconnected all the same.
-			foreach (array('sandbox', 'live') as $environment) {
-				$app_id = (string) ($settings[$environment . '_app_id'] ?? '');
-				$shop_id = (string) ($settings[$environment . '_shop_id'] ?? '');
-				$key = (string) ($settings[$environment . '_token'] ?? '');
+			// The connection read above, once, is retired at PaymentHood first, while the store
+			// still holds its keys. Best effort: the store is disconnected all the same.
+			$kept_keys = $this->retire_connection_keys($settings);
+			$this->keep_unretired_keys($user_id, $kept_keys);
 
-				if ($app_id !== '' && $shop_id !== '' && PaymentHood_Payment_Service::is_v2_key($key)) {
-					$this->app_service->end_event_subscription($app_id, $shop_id, $key);
-				}
+			// Another admin's connect may have stored a newer connection while the calls were on
+			// their way: it is kept, never cleared for the one this disconnect read
+			$current = $this->read_settings_now($option_key);
+
+			if (!$this->is_same_connection($settings, $current)) {
+				$this->log('Disconnect left a newer connection in place', 'notice', array(
+					'user_id' => $user_id,
+					'project_id' => $project['id'],
+				));
+
+				wp_safe_redirect(add_query_arg(array('paymenthood_setup' => 'superseded'), $this->get_settings_page_url()));
+				exit;
 			}
 
-			if ($remaining_settings !== $settings) {
+			$remaining_settings = array_diff_key($current, $connection_keys);
+
+			if ($remaining_settings !== $current) {
 				update_option($option_key, $remaining_settings);
 
 				$stored = get_option($option_key, array());
@@ -3286,6 +3448,33 @@ function paymenthood_init_gateway_class()
 
 			wp_safe_redirect(add_query_arg(array('paymenthood_setup' => 'disconnected'), $this->get_settings_page_url()));
 			exit;
+		}
+
+		/**
+		 * The settings as stored now, past this request's copy of them, which another
+		 * request's write does not change.
+		 */
+		protected function read_settings_now(string $option_key): array
+		{
+			wp_cache_delete('alloptions', 'options');
+			wp_cache_delete($option_key, 'options');
+			$settings = get_option($option_key, array());
+
+			return is_array($settings) ? $settings : array();
+		}
+
+		/**
+		 * Whether two readings of the settings hold the same connection: its apps and keys.
+		 */
+		protected function is_same_connection(array $read, array $current): bool
+		{
+			foreach (array('sandbox_app_id', 'sandbox_token', 'live_app_id', 'live_token') as $key) {
+				if ((string) ($read[$key] ?? '') !== (string) ($current[$key] ?? '')) {
+					return false;
+				}
+			}
+
+			return true;
 		}
 
 		/**

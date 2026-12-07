@@ -397,4 +397,31 @@ $found = secrets_in($logLines, array('Please try another day', 'does not support
 check('no log line holds a problem\'s detail, which is PaymentHood\'s text' . ($found === array() ? '' : ': found ' . implode(', ', $found)),
     $found === array());
 
+// ---------------------------------------------------------------------------------------------------------------------
+section('No refund notice on an order\'s page for a user who may not edit the order');
+
+// 1.1.0 told any back-office user on an order's page whether its payment could be refunded, through an admin notice of
+// its own; 1.2.0 took it away. The plugin's one admin notice is its settings page's, and its order card is WooCommerce's
+// order screen's, which WooCommerce opens only to a user who may edit that order.
+// the hooks one gateway adds, as World keeps every gateway's of the run
+store($settings);
+$added = count(World::$hooks);
+new PaymentHood_Gateway();
+$hooks = array_count_values(array_slice(World::$hooks, $added));
+World::$orders[42] = new WC_Order(42, 'processing', 'paymenthood', binding() + kept() + array('_paymenthood_provider_name' => 'Stripe'));
+$notices = '';
+
+foreach (array(array('post' => '42'), array('page' => 'wc-orders', 'action' => 'edit', 'id' => '42')) as $query) {
+    World::$userId = 9;
+    World::$userCanManage = false;
+    $_GET = add_magic_quotes($query);
+    ob_start();
+    (new PaymentHood_Gateway())->render_admin_notices();
+    $notices .= (string) ob_get_clean();
+}
+
+check('a gateway adds one admin notice, and no order screen\'s notice of a refund', ($hooks['admin_notices'] ?? 0) === 1
+    && !method_exists('PaymentHood_Gateway', 'render_manual_refund_admin_notice'));
+check('on an order\'s page (classic and HPOS), a user who may not edit orders is shown nothing', $notices === '');
+
 finish();

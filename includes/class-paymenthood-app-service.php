@@ -11,6 +11,10 @@ class PaymentHood_App_Service
     private const SANDBOX_KEY_PREFIX = 'ph_sandbox_';
     private const LIVE_KEY_PREFIX = 'ph_live_';
 
+    // A disconnect's and a replaced connection's calls, each a key's: four at most in one admin's request, which a host
+    // may end early.
+    private const RETIRE_TIMEOUT_SECONDS = 10;
+
     private string $base_url;
     private $logger;
 
@@ -71,14 +75,16 @@ class PaymentHood_App_Service
 
         if ($status_code !== 200) {
             $error_type = $this->get_error_type_name($body);
+            $is_project_closed = $status_code === 400 && str_ends_with($error_type, 'ProjectClosedException');
 
+            // What the answer says stays out of the log: its status, and the plugin's own reason
             $this->log('PaymentHood refused the connect', 'error', array(
                 'project_id' => $project_id,
                 'status_code' => $status_code,
-                'error_type' => $error_type,
+                'reason' => $is_project_closed ? 'project_closed' : 'refused',
             ));
 
-            if ($status_code === 400 && str_ends_with($error_type, 'ProjectClosedException')) {
+            if ($is_project_closed) {
                 return new WP_Error(
                     'connect_project_closed',
                     __( 'This project is closed. Start again and choose another project.', 'paymenthood' )
@@ -214,16 +220,15 @@ class PaymentHood_App_Service
     }
 
     /**
-     * The exception name in one of the console API's error answers, where there is one. It is the only part of an
-     * answer's body that is logged, and only when it reads as a name.
+     * The exception name in one of the console API's error answers, where there is one: TypeName, as the console API
+     * writes it, or typeName, as an older answer did. The plugin branches on it, and never logs it.
      *
      * @param mixed $body The decoded answer.
      */
     private function get_error_type_name($body): string
     {
-        $type_name = is_array($body) && isset($body['typeName']) && is_string($body['typeName'])
-            ? $body['typeName']
-            : '';
+        $type_name = is_array($body) ? ($body['TypeName'] ?? $body['typeName'] ?? '') : '';
+        $type_name = is_string($type_name) ? $type_name : '';
 
         return preg_match('/^[A-Za-z0-9_.]{1,200}$/D', $type_name) ? $type_name : '';
     }
@@ -241,7 +246,7 @@ class PaymentHood_App_Service
             'url' => $webhook_url,
             'authorizationHeaderScheme' => 'Bearer',
             'authorizationHeaderParameter' => $webhook_token,
-        ));
+        ), PaymentHood_Payment_Service::TIMEOUT_SECONDS);
     }
 
     /**
@@ -253,7 +258,49 @@ class PaymentHood_App_Service
      */
     public function end_event_subscription(string $app_id, string $shop_id, string $key)
     {
-        return $this->put_event_subscription($app_id, $shop_id, $key, array('url' => null));
+        return $this->put_event_subscription($app_id, $shop_id, $key, array('url' => null), self::RETIRE_TIMEOUT_SECONDS);
+    }
+
+    /**
+     * Retires a shop's key at PaymentHood, as the store forgets it at a disconnect: the key that calls retires itself
+     * (DELETE /api/shop-keys/current). Only 204 says it works no more, retired now or before; any other answer, or none,
+     * leaves it as it may be, working, and the admin is told to revoke it in the console.
+     *
+     * @return true|WP_Error
+     */
+    public function retire_key(string $app_id, string $key)
+    {
+        $response = wp_remote_request(
+            $this->base_url . '/api/shop-keys/current',
+            array(
+                'method' => 'DELETE',
+                'timeout' => self::RETIRE_TIMEOUT_SECONDS,
+                // The request carries the key: it follows no redirect.
+                'redirection' => 0,
+                'headers' => array(
+                    'Authorization' => 'Bearer ' . $key,
+                    'Accept' => 'application/json',
+                ),
+            )
+        );
+
+        $status_code = wp_remote_retrieve_response_code($response);
+
+        if (!is_wp_error($response) && $status_code === 204) {
+            $this->log('Shop key retired at PaymentHood. AppId: ' . $app_id, 'info');
+
+            return true;
+        }
+
+        // Nothing the answer or the transport said goes into the log: its status, and the plugin's own reason
+        $this->log('Shop key not retired at PaymentHood. AppId: ' . $app_id, 'warning', array(
+            'status_code' => $status_code,
+            'reason' => is_wp_error($response) ? 'unreachable' : 'unexpected_status',
+        ));
+
+        return is_wp_error($response)
+            ? $response
+            : new WP_Error('key_not_retired', sprintf('PaymentHood answered the retirement of the key with HTTP %d.', (int) $status_code));
     }
 
     /**
@@ -261,7 +308,7 @@ class PaymentHood_App_Service
      *
      * @return true|WP_Error
      */
-    private function put_event_subscription(string $app_id, string $shop_id, string $key, array $subscription)
+    private function put_event_subscription(string $app_id, string $shop_id, string $key, array $subscription, int $timeout)
     {
         $this->log('Start setting the event subscription. AppId: ' . $app_id . ', ShopId: ' . $shop_id, 'info', array(
             'ends_events' => $subscription['url'] === null,
@@ -271,7 +318,7 @@ class PaymentHood_App_Service
             $this->base_url . '/api/apps/' . rawurlencode($app_id) . '/shops/' . rawurlencode($shop_id) . '/event-subscription',
             array(
                 'method' => 'PUT',
-                'timeout' => PaymentHood_Payment_Service::TIMEOUT_SECONDS,
+                'timeout' => $timeout,
                 // The request carries the key and the webhook token: it follows no redirect.
                 'redirection' => 0,
                 'headers' => array(
@@ -286,15 +333,14 @@ class PaymentHood_App_Service
         $status_code = wp_remote_retrieve_response_code($response);
 
         if (is_wp_error($response) || $status_code !== 200) {
-            // The answer's body stays out of the log and out of the error. This request
-            // carried the shop's key and its webhook token, and what an error answer
-            // repeats of them is not this plugin's to know.
+            // Nothing the answer or the transport said goes into the log or the error: this
+            // request carried the shop's key and its webhook token, and what an answer
+            // repeats of them is not this plugin's to know. Its status, and a reason.
             $this->log('Error in setting the event subscription', 'error', array(
                 'app_id' => $app_id,
                 'shop_id' => $shop_id,
                 'status_code' => $status_code,
-                'error_type' => is_wp_error($response) ? '' : $this->get_error_type_name(json_decode((string) wp_remote_retrieve_body($response), true)),
-                'error' => is_wp_error($response) ? $response->get_error_message() : '',
+                'reason' => is_wp_error($response) ? 'unreachable' : 'unexpected_status',
             ));
 
             if (is_wp_error($response)) {

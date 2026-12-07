@@ -1,5 +1,9 @@
 *** PaymentHood Payment Gateway Changelog ***
 
+2026-12-06 - version 1.2.2
+* Security - Disconnect retires each of the store's two keys at PaymentHood, after ending its shop's events, so the keys the store forgets work nowhere. Where PaymentHood can't be reached, or does not confirm it, the store is disconnected all the same, and the settings page tells you to revoke the key in the PaymentHood console if it is still active, with a link to its shop's page; a shop's events not confirmed stopped are named apart. A connection another admin saved meanwhile is kept. A connect to another project, or to the same one again, retires the keys of the connection it replaced in the same way, once the new connection is saved: a connect that fails leaves the old one working.
+* Fixed - Connecting to a closed project now says the project is closed, as PaymentHood names the error, where it said only that the connection could not be completed.
+
 2026-12-03 - version 1.2.1
 * Security - An order whose payment had ended unpaid, been refunded or been disputed could be completed without payment when the customer tried the checkout again. The checkout now reads the payment and acts on it: an ended payment cancels a pending order, and a failed one stays failed.
 * Fixed - A payment refunded in full, or whose dispute was lost, before its order was marked paid did not go through: the order is now cancelled, which puts its stock back (it used to be marked refunded or failed). It never passes through Processing, so no paid-order emails go out, and its note says what was captured and refunded. For a lost dispute, the email to you says the order was cancelled and nothing is to be shipped.

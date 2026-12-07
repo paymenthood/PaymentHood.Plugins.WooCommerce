@@ -56,7 +56,8 @@ function connection(array $sandbox = array(), array $live = array()): array
  * each app's subscription with 200, or as $subscriptions says by app id; $failWriteAt: the update_option() call,
  * counted from 1, that does not go through.
  */
-function callback(array $settings, array $answer, array $subscriptions = array(), int $failWriteAt = 0): array
+function callback(array $settings, array $answer, array $subscriptions = array(), int $failWriteAt = 0,
+    ?callable $before = null): array
 {
     global $logLines, $codes;
 
@@ -84,6 +85,10 @@ function callback(array $settings, array $answer, array $subscriptions = array()
             $reply = $subscriptions[$app['appId']] ?? array(200, array('url' => WEBHOOK_URL, 'isSigningEnabled' => true));
             World::answer('PUT', CONSOLE_API . '/apps/' . $app['appId'] . '/shops/' . $app['shopId'] . '/event-subscription', $reply[0], $reply[1]);
         }
+    }
+
+    if ($before !== null) {
+        $before();
     }
 
     $halt = halted(static function () use ($gateway): void {
@@ -350,6 +355,19 @@ foreach (array(
         && $run['settings'] === $before && count($run['calls']) === 1);
 }
 
+// The console API names an error's type TypeName, as GrayMint's error body does; an older answer named it typeName
+$run = callback($before, array(400, array('TypeName' => 'ProjectClosedException', 'Message' => 'Project ' . PROJECT_ID . ' is closed.',
+    'Data' => array('ProblemCode' => 'projectClosed'))));
+check('a closed project, as the console API answers it (TypeName): refused with its own message, nothing kept',
+    error_page($run, 'connect_project_closed') && $run['settings'] === $before);
+check('and the log says so by a reason of the plugin\'s own, never the answer\'s type name',
+    count(preg_grep('/refused the connect.*"reason":"project_closed"/', log_lines())) === 1
+    && preg_grep('/ProjectClosedException/', log_lines()) === array());
+
+$run = callback($before, array(400, array('typeName' => 'PaymentHood.Services.Exceptions.ProjectClosedException')));
+check('a closed project named as an older answer did (typeName): refused with its own message', error_page($run, 'connect_project_closed')
+    && $run['settings'] === $before);
+
 $run = callback($before, array(401, array('typeName' => 'UnauthorizedAccessException')));
 check('a code that ran out of time: refused with its own message, nothing kept', error_page($run, 'connect_code_expired')
     && $run['settings'] === $before);
@@ -423,6 +441,466 @@ check('one PaymentHood refuses does not stop the disconnect: the connection is g
     && strpos($halt->target, 'paymenthood_setup=disconnected') !== false
     && array_intersect_key(World::$options['woocommerce_paymenthood_settings'], array_flip(array('sandbox_token', 'live_token',
         'sandbox_shop_id', 'live_shop_id', 'sandbox_webhook_signing_secret'))) === array());
+
+// ---------------------------------------------------------------------------------------------------------------------
+section('Disconnecting retires each app\'s key at PaymentHood, and says which it could not');
+
+const RETIRE_URL = CONSOLE_API . '/shop-keys/current';
+
+/**
+ * A disconnect of a store with $settings by admin 7, each shop's events ended (200) and each key's retirement answered
+ * as $retire says by mode (204 where none is named; 0: no answer); then the settings page it is sent back to, seen first
+ * by $viewer, then by the admin who disconnected: the halt, the requests, the page's notices and the settings left.
+ */
+function disconnect(array $settings, array $retire = array(), int $viewer = 7, array $ends = array(),
+    ?callable $meanwhile = null): array
+{
+    global $logLines;
+
+    $gateway = store($settings);
+    as_admin();
+    $_POST = add_magic_quotes(array('paymenthood_disconnect_nonce' => 'nonce-paymenthood_disconnect'));
+
+    foreach (array('sandbox' => 'sandboxapp', 'live' => 'liveapp') as $mode => $app_id) {
+        $shop_id = $mode === 'sandbox' ? SANDBOX_SHOP : LIVE_SHOP;
+        $end = $ends[$mode] ?? array(200, array('url' => null));
+        World::answer('PUT', CONSOLE_API . '/apps/' . $app_id . '/shops/' . $shop_id . '/event-subscription', $end[0], $end[1]);
+    }
+
+    answer_retirements($settings, $retire);
+
+    // another request's write while the last retirement is on its way
+    if ($meanwhile !== null) {
+        $last = array_pop(World::$onCall['DELETE ' . RETIRE_URL]);
+        World::$onCall['DELETE ' . RETIRE_URL][] = static function () use ($last, $meanwhile): void {
+            $last();
+            $meanwhile();
+        };
+    }
+
+    $halt = halted(static function () use ($gateway): void {
+        $gateway->disconnect_handler();
+    });
+    $requests = World::$requests;
+
+    // the settings page the admin is sent back to, in the same session
+    $_SERVER['REQUEST_METHOD'] = 'GET';
+    $_POST = array();
+    $seen = array();
+
+    // the result the disconnect named in the address it sent its admin to
+    $result = $halt !== null && preg_match('/paymenthood_setup=([a-z_]+)/', $halt->target, $named) === 1 ? $named[1] : 'disconnected';
+
+    foreach (array_unique(array($viewer, 7)) as $user_id) {
+        World::$userId = $user_id;
+        $seen[$user_id] = settings_page_notices($result);
+    }
+
+    $logLines = array_merge($logLines, log_lines());
+
+    return array(
+        'halt'     => $halt,
+        'requests' => $requests,
+        'notices'  => $seen[7],
+        'viewer'   => $seen[$viewer],
+        'settings' => World::$options['woocommerce_paymenthood_settings'] ?? array(),
+        'logs'     => log_lines(),
+    );
+}
+
+/**
+ * The retirements of the keys $settings hold, each answered by the key it carries, as PaymentHood answers each key alone:
+ * as $retire says by mode, 204 where none is named; any other key 500.
+ */
+function answer_retirements(array $settings, array $retire): void
+{
+    $answers = array();
+
+    foreach (array('sandbox', 'live') as $mode) {
+        $key = (string) ($settings[$mode . '_token'] ?? '');
+        $answers[$key] = $retire[$mode] ?? array(204, '');
+    }
+
+    World::$onCall['DELETE ' . RETIRE_URL] = array();
+    World::$answers['DELETE ' . RETIRE_URL] = array();
+
+    foreach (array('sandbox', 'live') as $mode) {
+        World::$onCall['DELETE ' . RETIRE_URL][] = static function () use ($answers): void {
+            $request = World::$requests[count(World::$requests) - 1];
+            $key = substr((string) ($request['headers']['Authorization'] ?? ''), strlen('Bearer '));
+            $answer = $answers[$key] ?? array(500, '');
+            World::$answers['DELETE ' . RETIRE_URL] = array(array($answer[0], is_string($answer[1]) ? $answer[1] : (string) json_encode($answer[1])));
+        };
+    }
+}
+
+/** The notices of the settings page a connect or a disconnect sends its admin back to, as the signed-in user sees them. */
+function settings_page_notices(string $result = 'disconnected'): string
+{
+    $_GET = add_magic_quotes(array('page' => 'wc-settings', 'tab' => 'checkout', 'section' => 'paymenthood',
+        'paymenthood_setup' => $result));
+    ob_start();
+    (new PaymentHood_Gateway())->render_admin_notices();
+
+    return (string) ob_get_clean();
+}
+
+/** The run's requests of a method and address, in order. */
+function requests_to(array $run, string $method, string $url): array
+{
+    return array_values(array_filter($run['requests'], static function (array $request) use ($method, $url): bool {
+        return $request['method'] === $method && $request['url'] === $url;
+    }));
+}
+
+/** Whether the run's settings hold nothing of the connection. */
+function connection_gone(array $run): bool
+{
+    return $run['halt'] !== null && $run['halt']->kind === 'redirect'
+        && strpos($run['halt']->target, 'paymenthood_setup=disconnected') !== false
+        && array_intersect_key($run['settings'], array_flip(array('project_id', 'sandbox_token', 'live_token', 'sandbox_app_id',
+            'live_app_id', 'sandbox_shop_id', 'live_shop_id'))) === array();
+}
+
+/** The console's page a warning links: the app's shop's, or the console's apps where an id is not known. */
+function shop_page(string $app_id, string $shop_id): string
+{
+    return $app_id === '' || $shop_id === ''
+        ? 'https://console.paymenthood.com/apps'
+        : 'https://console.paymenthood.com/apps/' . $app_id . '/shops/' . $shop_id;
+}
+
+/** Whether the page warns that the key of $label's app ($app_id, its shop $shop_id) may be active, with its shop's page. */
+function warns_of(array $run, string $label, string $app_id, string $shop_id): bool
+{
+    return strpos($run['notices'], 'PaymentHood could not confirm that the store’s key of the ' . $label . ' app was retired; if it is still active, revoke it in the PaymentHood console, <a href="' . shop_page($app_id, $shop_id) . '"') !== false;
+}
+
+/** Whether the page warns that the events of $label's app may still come, with its shop's page. */
+function warns_of_events(array $run, string $label, string $app_id, string $shop_id): bool
+{
+    return strpos($run['notices'], 'PaymentHood could not confirm that the store’s events of the ' . $label . ' app were stopped, so it may still send them; stop them in the PaymentHood console, <a href="' . shop_page($app_id, $shop_id) . '"') !== false;
+}
+
+$run = disconnect($settings);
+$retirements = requests_to($run, 'DELETE', RETIRE_URL);
+$order = array_map(static function (array $request): string {
+    return $request['method'] . ' ' . $request['url'] . ' ' . ($request['headers']['Authorization'] ?? '');
+}, $run['requests']);
+
+check('each key retires itself: DELETE {console}/shop-keys/current with that app\'s own key as Bearer, no body, JSON accepted',
+    count($retirements) === 2
+    && ($retirements[0]['headers']['Authorization'] ?? '') === 'Bearer ' . $keys['sandbox']
+    && ($retirements[1]['headers']['Authorization'] ?? '') === 'Bearer ' . $keys['live']
+    && $retirements[0]['rawBody'] === null && $retirements[1]['rawBody'] === null
+    && ($retirements[0]['headers']['Accept'] ?? '') === 'application/json');
+check('each after its own shop\'s events ended, with the same key', $order === array(
+    'PUT ' . CONSOLE_API . '/apps/sandboxapp/shops/' . SANDBOX_SHOP . '/event-subscription Bearer ' . $keys['sandbox'],
+    'DELETE ' . RETIRE_URL . ' Bearer ' . $keys['sandbox'],
+    'PUT ' . CONSOLE_API . '/apps/liveapp/shops/' . LIVE_SHOP . '/event-subscription Bearer ' . $keys['live'],
+    'DELETE ' . RETIRE_URL . ' Bearer ' . $keys['live'],
+));
+$ends = array_values(array_filter($run['requests'], static function (array $request): bool {
+    return $request['method'] === 'PUT';
+}));
+check('following no redirect, and stopping after 10 seconds, the ends and the retirements alike, as each carries a key',
+    count($retirements) === 2 && $retirements[0]['redirection'] === 0 && $retirements[1]['redirection'] === 0
+    && $retirements[0]['timeout'] === 10 && $retirements[1]['timeout'] === 10
+    && count($ends) === 2 && $ends[0]['timeout'] === 10 && $ends[1]['timeout'] === 10);
+check('both retired (204): the connection is gone, and the page says so with no warning', connection_gone($run)
+    && strpos($run['notices'], 'This store is disconnected.') !== false
+    && strpos($run['notices'], 'could not confirm') === false);
+check('and the log says each app\'s key was retired, by its app', count(preg_grep('/key retired.*sandboxapp/i', $run['logs'])) === 1
+    && count(preg_grep('/key retired.*liveapp/i', $run['logs'])) === 1);
+
+foreach (array(
+    'PaymentHood not reached for the live key'      => array('live', array(0, '')),
+    'the sandbox key answered 500'                  => array('sandbox', array(500, array('TypeName' => 'BodyMarkerException',
+        'Message' => 'body-marker-text'))),
+    'the live key answered 401'                     => array('live', array(401, array('TypeName' => 'BodyMarkerException',
+        'Message' => 'body-marker-text'))),
+    'the live key answered 200, not 204'            => array('live', array(200, 'body-marker-text')),
+) as $what => [$mode, $answer]) {
+    $run = disconnect($settings, array($mode => $answer));
+    $label = $mode === 'live' ? 'Live' : 'Sandbox';
+    $other = $mode === 'live' ? 'Sandbox' : 'Live';
+    $app_id = $mode . 'app';
+    $shop_id = $mode === 'live' ? LIVE_SHOP : SANDBOX_SHOP;
+
+    check("$what: the store is disconnected all the same, both keys asked", connection_gone($run)
+        && count(requests_to($run, 'DELETE', RETIRE_URL)) === 2
+        && strpos($run['notices'], 'This store is disconnected.') !== false);
+    check("$what: the page warns that the $label app's key stays valid, with its shop's page in the console, and of no other",
+        warns_of($run, $label, $app_id, $shop_id) && strpos($run['notices'], 'key of the ' . $other . ' app') === false);
+    $why = $answer[0] === 0 ? '/"reason":"unreachable"/' : '/"status_code":' . $answer[0] . ',"reason":"unexpected_status"/';
+    check("$what: the log names the app whose key was not retired, its status and a reason of the plugin's own",
+        count($not_retired = preg_grep('/key not retired.*' . $app_id . '/i', $run['logs'])) === 1
+        && count(preg_grep($why, $not_retired)) === 1);
+    check("$what: and no log line holds the answer's body, its type's name nor a transport's words",
+        preg_grep('/body-marker|BodyMarker|cURL error/i', $run['logs']) === array());
+}
+
+$run = disconnect($settings, array('sandbox' => array(0, ''), 'live' => array(503, '')));
+check('neither key retired: the page warns of both', warns_of($run, 'Sandbox', 'sandboxapp', SANDBOX_SHOP)
+    && warns_of($run, 'Live', 'liveapp', LIVE_SHOP) && connection_gone($run));
+
+$shown = $run['notices'];
+$again = settings_page_notices();
+check('the warning is shown once: the page opened again says the store is disconnected alone',
+    strpos($shown, 'could not confirm') !== false && strpos($again, 'This store is disconnected.') !== false
+    && strpos($again, 'could not confirm') === false);
+
+$other_admin = disconnect($settings, array('live' => array(0, '')), 8);
+check('the warning is the admin\'s who disconnected: another admin\'s page shows none, and theirs shows it after',
+    strpos($other_admin['viewer'], 'This store is disconnected.') !== false && strpos($other_admin['viewer'], 'could not confirm') === false
+    && warns_of($other_admin, 'Live', 'liveapp', LIVE_SHOP));
+
+$run = disconnect($v1);
+check('a store connected by an earlier version (v1 tokens): no token is sent to be retired, and it is disconnected',
+    requests_to($run, 'DELETE', RETIRE_URL) === array() && connection_gone($run)
+    && strpos($run['notices'], 'could not confirm') === false);
+
+$found = secrets_in(array($shown, $again, $other_admin['notices'], $other_admin['viewer']), array_values($keys));
+check('no notice of a disconnect holds a key', $found === array());
+
+// E5: a shop's events not confirmed ended are named apart from its key, even where the key was retired
+$run = disconnect($settings, array(), 7, array('live' => array(500, array('TypeName' => 'Exception'))));
+check('the live shop\'s events end refused, its key retired: the page warns that the live events may still come, with its '
+    . 'shop\'s page, and of no key', connection_gone($run) && warns_of_events($run, 'Live', 'liveapp', LIVE_SHOP)
+    && strpos($run['notices'], 'store’s events of the Sandbox app') === false
+    && strpos($run['notices'], 'store’s key of the') === false);
+$run = disconnect($settings, array(), 7, array('sandbox' => array(0, '')));
+check('the sandbox shop\'s events end not answered: the page warns of the sandbox events', warns_of_events($run, 'Sandbox',
+    'sandboxapp', SANDBOX_SHOP));
+
+// E8: a key the store holds without its shop or app: retired by the key alone, its events not ended for want of an
+// address, and both warnings link the console's apps
+$run = disconnect(array('live_shop_id' => '') + $settings, array('live' => array(0, '')));
+check('a live key with no shop id: retired all the same, its events not asked, and the warnings link the console\'s apps',
+    count(requests_to($run, 'DELETE', RETIRE_URL)) === 2
+    && requests_to($run, 'PUT', CONSOLE_API . '/apps/liveapp/shops//event-subscription') === array()
+    && warns_of($run, 'Live', 'liveapp', '') && warns_of_events($run, 'Live', 'liveapp', '')
+    && strpos($run['notices'], '/apps//shops') === false && strpos($run['notices'], '/apps/liveapp/shops"') === false);
+$run = disconnect(array('live_app_id' => '') + $settings, array('live' => array(0, '')));
+check('a live key with no app id: retired all the same, and the warning links the console\'s apps',
+    count(requests_to($run, 'DELETE', RETIRE_URL)) === 2 && warns_of($run, 'Live', '', LIVE_SHOP)
+    && strpos($run['notices'], '/apps//shops') === false);
+
+// E8: a key's mode is its own, by its prefix, whatever slot it sits in
+$misplaced = new_key('live');
+$run = disconnect(array('sandbox_token' => $misplaced) + $settings, array('sandbox' => array(0, '')));
+check('a live key in the sandbox slot: retired with that key, and named the Live app\'s',
+    ($retired = requests_to($run, 'DELETE', RETIRE_URL)) !== array()
+    && ($retired[0]['headers']['Authorization'] ?? '') === 'Bearer ' . $misplaced
+    && warns_of($run, 'Live', 'sandboxapp', SANDBOX_SHOP)
+    && strpos($run['notices'], 'store’s key of the Sandbox app') === false);
+
+// E2: a connection saved meanwhile, by another admin's connect while the retirements were on their way, is never cleared
+$newer = array('sandbox_token' => new_key('sandbox'), 'live_token' => new_key('live'), 'sandbox_app_id' => 'sandboxapp3',
+    'live_app_id' => 'liveapp3') + $settings;
+$run = disconnect($settings, array('live' => array(0, '')), 7, array(), static function () use ($newer): void {
+    World::$options['woocommerce_paymenthood_settings'] = $newer;
+});
+check('a connection saved meanwhile survives the disconnect, which retired the one it read', count(requests_to($run, 'DELETE',
+    RETIRE_URL)) === 2 && array_intersect_key($run['settings'], $newer) === $newer
+    && ($run['requests'][3]['headers']['Authorization'] ?? '') === 'Bearer ' . $keys['live']);
+check('and the page says the newer connection was kept, beside the warning of the key it read',
+    strpos($run['notices'], 'The store was connected again while it was being disconnected, so that newer connection was kept.') !== false
+    && warns_of($run, 'Live', 'liveapp', LIVE_SHOP));
+
+// E7: a disconnect that finds no keys (a second press, its page not seen yet) never erases the warning waiting for its admin
+$gateway = store($settings);
+as_admin();
+$_POST = add_magic_quotes(array('paymenthood_disconnect_nonce' => 'nonce-paymenthood_disconnect'));
+answer_retirements($settings, array('live' => array(0, '')));
+halted(static function () use ($gateway): void {
+    $gateway->disconnect_handler();
+});
+$_SERVER['REQUEST_METHOD'] = 'POST';
+$_POST = add_magic_quotes(array('paymenthood_disconnect_nonce' => 'nonce-paymenthood_disconnect'));
+$second = new PaymentHood_Gateway();
+halted(static function () use ($second): void {
+    $second->disconnect_handler();
+});
+$_SERVER['REQUEST_METHOD'] = 'GET';
+$run = array('notices' => settings_page_notices());
+check('a second Disconnect, finding no keys, keeps the first one\'s warning for its admin', warns_of($run, 'Live', 'liveapp',
+    LIVE_SHOP));
+
+// and one that finds keys again (the store connected in between) adds its own warnings to those still waiting
+$gateway = store($settings);
+as_admin();
+$_POST = add_magic_quotes(array('paymenthood_disconnect_nonce' => 'nonce-paymenthood_disconnect'));
+answer_retirements($settings, array('live' => array(0, '')));
+halted(static function () use ($gateway): void {
+    $gateway->disconnect_handler();
+});
+World::$options['woocommerce_paymenthood_settings'] = $settings;
+$_SERVER['REQUEST_METHOD'] = 'POST';
+$_POST = add_magic_quotes(array('paymenthood_disconnect_nonce' => 'nonce-paymenthood_disconnect'));
+answer_retirements($settings, array('sandbox' => array(0, '')));
+$second = new PaymentHood_Gateway();
+halted(static function () use ($second): void {
+    $second->disconnect_handler();
+});
+$_SERVER['REQUEST_METHOD'] = 'GET';
+$run = array('notices' => settings_page_notices());
+check('a second Disconnect that finds keys again keeps the first one\'s warning beside its own', warns_of($run, 'Live', 'liveapp',
+    LIVE_SHOP) && warns_of($run, 'Sandbox', 'sandboxapp', SANDBOX_SHOP));
+
+// E10: the warnings' words are in the translation template
+$pot = (string) file_get_contents(dirname(__DIR__) . '/languages/paymenthood.pot');
+check('the .pot holds the warnings\' words and the newer connection\'s', strpos($pot, 'PaymentHood could not confirm that the store’s key of the %1$s app was retired') !== false
+    && strpos($pot, 'PaymentHood could not confirm that the store’s events of the %1$s app were stopped') !== false
+    && strpos($pot, 'The store was connected again while it was being disconnected, so that newer connection was kept.') !== false);
+
+// ---------------------------------------------------------------------------------------------------------------------
+section('A connect that replaces a working connection retires the old keys, once the new ones are in hand');
+
+const SANDBOX_SHOP_2 = '0c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f';
+const LIVE_SHOP_2 = '7e6d5c4b-3a29-4180-9f7e-6d5c4b3a2910';
+
+$newKeys = array('sandbox' => new_key('sandbox'), 'live' => new_key('live'));
+
+/** The connect's answer with new keys: another project's apps and shops, or the same apps' same shops. */
+function replacing(bool $sameShops = false): array
+{
+    global $newKeys;
+
+    $other = static function (string $app_id, string $shop_id) use ($sameShops): array {
+        return $sameShops ? array() : array('appId' => $app_id, 'shopId' => $shop_id);
+    };
+
+    return connection(
+        array('apiKey' => $newKeys['sandbox'], 'authorizationCode' => $newKeys['sandbox']) + $other('sandboxapp2', SANDBOX_SHOP_2),
+        array('apiKey' => $newKeys['live'], 'authorizationCode' => $newKeys['live']) + $other('liveapp2', LIVE_SHOP_2)
+    );
+}
+
+/**
+ * The console's return to a store connected as $settings, the exchange answered with $answer; the old shops' ends answered
+ * 200 and the old keys' retirements as $retire says by mode (204 where none is named); then the settings page the admin is
+ * sent back to.
+ */
+function reconnect(array $settings, array $answer, array $retire = array(), int $failWriteAt = 0, array $ends = array()): array
+{
+    $run = callback($settings, $answer, array(), $failWriteAt, static function () use ($settings, $retire, $ends): void {
+        foreach (array('sandbox', 'live') as $mode) {
+            $old = CONSOLE_API . '/apps/' . ($settings[$mode . '_app_id'] ?? '') . '/shops/' . ($settings[$mode . '_shop_id'] ?? '')
+                . '/event-subscription';
+
+            if (!isset(World::$answers['PUT ' . $old])) {
+                $end = $ends[$mode] ?? array(200, array('url' => null));
+                World::answer('PUT', $old, $end[0], $end[1]);
+            }
+        }
+
+        answer_retirements($settings, $retire);
+    });
+
+    $_SERVER['REQUEST_METHOD'] = 'GET';
+    World::$userId = 7;
+    $run['notices'] = settings_page_notices($run['halt'] !== null && strpos($run['halt']->target, 'paymenthood_setup=replaced') !== false
+        ? 'replaced' : 'success');
+    $run['logs'] = log_lines();
+
+    return $run;
+}
+
+/** Each request of the run, as its method, its address and its key. */
+function call_order(array $run): array
+{
+    return array_map(static function (array $request): string {
+        return $request['method'] . ' ' . $request['url'] . ' ' . ($request['headers']['Authorization'] ?? '');
+    }, $run['requests']);
+}
+
+$run = reconnect($settings, array(200, replacing()));
+$sub = static function (string $app_id, string $shop_id): string {
+    return CONSOLE_API . '/apps/' . $app_id . '/shops/' . $shop_id . '/event-subscription';
+};
+check('to another project: the old shops\' events end and the old keys retire, each with its own key, once the exchange has '
+    . 'answered and before the new shops are subscribed', call_order($run) === array(
+    'POST ' . CONSOLE_API . '/projects/' . PROJECT_ID . '/connections Bearer ' . $run['code'],
+    'PUT ' . $sub('sandboxapp', SANDBOX_SHOP) . ' Bearer ' . $keys['sandbox'],
+    'DELETE ' . RETIRE_URL . ' Bearer ' . $keys['sandbox'],
+    'PUT ' . $sub('liveapp', LIVE_SHOP) . ' Bearer ' . $keys['live'],
+    'DELETE ' . RETIRE_URL . ' Bearer ' . $keys['live'],
+    'PUT ' . $sub('sandboxapp2', SANDBOX_SHOP_2) . ' Bearer ' . $newKeys['sandbox'],
+    'PUT ' . $sub('liveapp2', LIVE_SHOP_2) . ' Bearer ' . $newKeys['live'],
+));
+$ends = array_values(array_filter($run['requests'], static function (array $request): bool {
+    return $request['method'] === 'PUT' && $request['rawBody'] === '{"url":null}';
+}));
+$retirements = requests_to($run, 'DELETE', RETIRE_URL);
+check('each old end with no address, each retirement with no body, neither following a redirect', count($ends) === 2
+    && count($retirements) === 2 && $retirements[0]['rawBody'] === null && $retirements[1]['rawBody'] === null
+    && $ends[0]['redirection'] === 0 && $retirements[0]['redirection'] === 0 && $retirements[1]['redirection'] === 0);
+check('the new connection is stored and subscribed as before, and the page says the project was replaced, with no warning',
+    ($run['settings']['sandbox_token'] ?? '') === $newKeys['sandbox'] && ($run['settings']['live_token'] ?? '') === $newKeys['live']
+    && ($run['settings']['live_app_id'] ?? '') === 'liveapp2' && ($run['settings']['sandbox_subscribed'] ?? '') === 'yes'
+    && ($run['settings']['live_subscribed'] ?? '') === 'yes' && $run['halt'] !== null
+    && strpos($run['halt']->target, 'paymenthood_setup=replaced') !== false
+    && strpos($run['notices'], 'could not confirm') === false);
+check('and the log says each old key was retired, by its old app', count(preg_grep('/key retired.*sandboxapp"?[^2]/i', $run['logs'])) === 1
+    && count(preg_grep('/key retired.*liveapp"?[^2]/i', $run['logs'])) === 1);
+
+$run = reconnect($settings, array(200, replacing(true)));
+check('to the same shops: no end of their events, as the new subscriptions replace them, and the old keys still retire',
+    call_order($run) === array(
+        'POST ' . CONSOLE_API . '/projects/' . PROJECT_ID . '/connections Bearer ' . $run['code'],
+        'DELETE ' . RETIRE_URL . ' Bearer ' . $keys['sandbox'],
+        'DELETE ' . RETIRE_URL . ' Bearer ' . $keys['live'],
+        'PUT ' . $sub('sandboxapp', SANDBOX_SHOP) . ' Bearer ' . $newKeys['sandbox'],
+        'PUT ' . $sub('liveapp', LIVE_SHOP) . ' Bearer ' . $newKeys['live'],
+    ) && ($run['settings']['sandbox_token'] ?? '') === $newKeys['sandbox']
+    && ($run['settings']['sandbox_webhook_token'] ?? '') === $settings['sandbox_webhook_token']);
+
+foreach (array(
+    'PaymentHood not reached for the old live key' => array('live', array(0, '')),
+    'the old sandbox key answered 500'             => array('sandbox', array(500, array('TypeName' => 'Exception'))),
+    'the old live key answered 401'                => array('live', array(401, array('TypeName' => 'AuthenticationException'))),
+) as $what => [$mode, $answer]) {
+    $run = reconnect($settings, array(200, replacing()), array($mode => $answer));
+    $label = $mode === 'live' ? 'Live' : 'Sandbox';
+    $other = $mode === 'live' ? 'Sandbox' : 'Live';
+
+    check("$what: the new connection is stored and subscribed all the same", ($run['settings'][$mode . '_token'] ?? '') === $newKeys[$mode]
+        && ($run['settings']['sandbox_subscribed'] ?? '') === 'yes' && ($run['settings']['live_subscribed'] ?? '') === 'yes'
+        && $run['halt'] !== null && strpos($run['halt']->target, 'paymenthood_setup=replaced') !== false);
+    check("$what: the page warns that the old $label app's key stays valid, with the old shop's page in the console, and of no other",
+        warns_of($run, $label, $mode . 'app', $mode === 'live' ? LIVE_SHOP : SANDBOX_SHOP)
+        && strpos($run['notices'], 'key of the ' . $other . ' app') === false);
+    check("$what: the log names the old app whose key was not retired", count(preg_grep('/key not retired.*' . $mode . 'app/i', $run['logs'])) === 1);
+}
+
+$run = reconnect($settings, array(403, array('TypeName' => 'UnauthorizedAccessException')));
+check('a connect PaymentHood refuses: no old key retired, no old shop\'s events ended, the old connection kept',
+    requests_to($run, 'DELETE', RETIRE_URL) === array() && count($run['calls']) === 1 && $run['settings'] === $settings);
+
+$run = reconnect($settings, array(200, connection(array('webhookSigningSecret' => ''))));
+check('a connect whose answer the store refuses: no old key retired, the old connection kept',
+    requests_to($run, 'DELETE', RETIRE_URL) === array() && count($run['calls']) === 1 && $run['settings'] === $settings);
+
+$run = reconnect($settings, array(200, replacing()), array(), 1);
+check('a connect whose store the database refuses: no old key retired, no old shop\'s events ended, the error page said',
+    error_page($run, 'connect_not_saved') && requests_to($run, 'DELETE', RETIRE_URL) === array() && count($run['calls']) === 1);
+
+$run = reconnect($settings, array(200, replacing()), array(), 0, array('live' => array(500, array('TypeName' => 'Exception'))));
+check('an old shop\'s events end refused at a connect to another project: the page warns of the old live events',
+    warns_of_events($run, 'Live', 'liveapp', LIVE_SHOP) && ($run['settings']['live_token'] ?? '') === $newKeys['live']);
+
+$run = reconnect($settings, array(200, connection()));
+check('an answer that gives back the keys the store holds: none of them retired, no shop\'s events ended',
+    requests_to($run, 'DELETE', RETIRE_URL) === array() && count($run['calls']) === 3
+    && ($run['settings']['live_token'] ?? '') === $keys['live']);
+
+$run = reconnect($v1, array(200, replacing()));
+check('a store connected by v1 tokens, connected again: no token sent to be retired, and the new keys stored',
+    requests_to($run, 'DELETE', RETIRE_URL) === array() && ($run['settings']['live_token'] ?? '') === $newKeys['live']);
+
+$found = secrets_in(array_merge($logLines, array($run['notices'])), array_merge(array_values($keys), array_values($newKeys)));
+check('no log line nor notice of a connect holds an old or a new key', $found === array());
 
 $found = secrets_in($logLines, array_merge(array_values($keys), array_values($secrets), $codes, array(
     $settings['sandbox_webhook_token'],
