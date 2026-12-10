@@ -1,5 +1,8 @@
 *** PaymentHood Payment Gateway Changelog ***
 
+2026-12-09 - version 1.2.3
+* Fixed - An order in a currency whose amounts have other than two decimals, such as Japanese yen (JPY) or Kuwaiti dinar (KWD), pays: its amount is sent in the currency's own decimals (1500 yen, not 1500.00, which PaymentHood refuses), and refunds and the amounts PaymentHood answers go the same way. Two-decimal currencies, USD and EUR among them, are as before.
+
 2026-12-06 - version 1.2.2
 * Security - Disconnect retires each of the store's two keys at PaymentHood, after ending its shop's events, so the keys the store forgets work nowhere. Where PaymentHood can't be reached, or does not confirm it, the store is disconnected all the same, and the settings page tells you to revoke the key in the PaymentHood console if it is still active, with a link to its shop's page; a shop's events not confirmed stopped are named apart. A connection another admin saved meanwhile is kept. A connect to another project, or to the same one again, retires the keys of the connection it replaced in the same way, once the new connection is saved: a connect that fails leaves the old one working.
 * Fixed - Connecting to a closed project now says the project is closed, as PaymentHood names the error, where it said only that the connection could not be completed.

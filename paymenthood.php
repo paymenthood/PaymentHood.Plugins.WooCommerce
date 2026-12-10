@@ -3,7 +3,7 @@
  * Plugin Name:          PaymentHood
  * Plugin URI:           https://www.paymenthood.com/integrations/woocommerce/
  * Description:          Accept payments via PaymentHood — a flexible, multi-provider payment gateway for WooCommerce.
- * Version:              1.2.2
+ * Version:              1.2.3
  * Author:               OmegaHood LLC
  * Author URI:           https://www.paymenthood.com/about/
  * Developer:            OmegaHood LLC
@@ -27,7 +27,7 @@ defined( 'ABSPATH' ) || exit;
 // The plugin's version, as the header above says. Every stylesheet, script and image the plugin serves carries it
 // (?ver=), so shops and their caches take the new files with the release that brings them. Raise it with the header,
 // readme.txt's Stable tag and both changelogs: tests/version-check.php fails when they differ.
-define('PAYMENTHOOD_VERSION', '1.2.2');
+define('PAYMENTHOOD_VERSION', '1.2.3');
 define('PAYMENTHOOD_PLUGIN_FILE', __FILE__);
 
 // The address of one of the plugin's files with its version, for an image: WordPress adds the version only to the
@@ -135,6 +135,7 @@ add_action('woocommerce_blocks_loaded', function () {
 });
 
 require_once plugin_dir_path(__FILE__) . 'includes/class-paymenthood-app-service.php';
+require_once plugin_dir_path(__FILE__) . 'includes/class-paymenthood-currency-decimals.php';
 require_once plugin_dir_path(__FILE__) . 'includes/class-paymenthood-payment-service.php';
 require_once plugin_dir_path(__FILE__) . 'includes/class-paymenthood-webhook-signature.php';
 
@@ -682,15 +683,15 @@ function paymenthood_init_gateway_class()
 		}
 
 		/**
-		 * Whether a payment is of the order's amount and currency, to the cent.
+		 * Whether a payment is of the order's amount and currency, to the currency's minor unit.
 		 */
 		protected function is_payment_of_order(array $payment, WC_Order $order): bool
 		{
-			$order_cents = $this->parse_cents($order->get_total());
+			$order_units = $this->get_order_total_units($order);
 
-			return $order_cents !== null
+			return $order_units !== null
 				&& ($payment['amount']['currency'] ?? null) === (string) $order->get_currency()
-				&& $this->get_money_cents($payment['amount'] ?? null) === $order_cents;
+				&& $this->get_money_units($payment['amount'] ?? null) === $order_units;
 		}
 
 		/**
@@ -712,91 +713,68 @@ function paymenthood_init_gateway_class()
 		}
 
 		/**
-		 * An amount in whole cents, as PaymentHood takes money in every currency: its
-		 * decimal string validated as it was given, never rounded first, so 9.999 is no
-		 * amount, never 10.00. Null for anything else: more than two decimals, a sign, an
-		 * exponent, no number, or more cents than this PHP's int holds (on 32-bit PHP).
+		 * An amount in its currency's minor units (¥1234 is 1234, $25.50 is 2550), as
+		 * PaymentHood takes money: a decimal string of the currency's ISO 4217 decimals at
+		 * most. Read as it was given, never rounded first, so 9.999 of USD or 1234.5 of JPY
+		 * is no amount, never 10.00 or 1235. Null for anything else: a fraction the
+		 * currency does not have, a sign, an exponent, no number, or more minor units than
+		 * this PHP's int holds (on 32-bit PHP).
 		 *
 		 * @param mixed $amount A decimal string, as WooCommerce keeps amounts, or a number.
 		 */
-		protected function parse_cents($amount): ?int
+		protected function parse_units($amount, string $currency): ?int
 		{
-			if (is_int($amount)) {
-				$amount = (string) $amount;
-			} elseif (is_float($amount)) {
-				$amount = $this->get_cents_text($amount);
-			}
-
-			if (!is_string($amount) || preg_match('/^([0-9]{1,13})(?:\.([0-9]{1,2}))?$/D', $amount, $parts) !== 1) {
-				return null;
-			}
-
-			// The cents as digits, compared with the largest int before they are one
-			$cents = ltrim($parts[1] . str_pad($parts[2] ?? '', 2, '0'), '0');
-			$cents = $cents === '' ? '0' : $cents;
-			$max = (string) $this->get_max_cents();
-
-			if (strlen($cents) > strlen($max) || (strlen($cents) === strlen($max) && strcmp($cents, $max) > 0)) {
-				return null;
-			}
-
-			return (int) $cents;
+			return PaymentHood_Currency_Decimals::to_minor_units($amount, $currency, $this->get_max_units());
 		}
 
 		/**
-		 * A float's text where it is exactly an amount of no more than two decimals (25.5
-		 * is "25.5"); null where it is not (0.1 + 0.2, or 9.999), as rounding it would
-		 * make it another amount.
+		 * The order's total in its currency's minor units; null where it is no amount of them
+		 * (a fraction of a yen, say).
 		 */
-		protected function get_cents_text(float $amount): ?string
+		protected function get_order_total_units(WC_Order $order): ?int
 		{
-			for ($decimals = 0; $decimals <= 2; $decimals++) {
-				$text = number_format($amount, $decimals, '.', '');
-
-				if ((float) $text === $amount) {
-					return $text;
-				}
-			}
-
-			return null;
+			return $this->parse_units($order->get_total(), (string) $order->get_currency());
 		}
 
 		/**
-		 * The most cents an amount may have: as many as this PHP's int holds.
+		 * The most minor units an amount may have: as many as this PHP's int holds.
 		 */
-		protected function get_max_cents(): int
+		protected function get_max_units(): int
 		{
 			return PHP_INT_MAX;
 		}
 
 		/**
-		 * Whether a money object reads as money: a value of whole cents and a currency.
+		 * Whether a money object reads as money: a currency and a value of its minor units.
 		 *
 		 * @param mixed $money
 		 */
 		protected function is_money($money): bool
 		{
-			return $this->get_money_cents($money) !== null && is_string($money['currency'] ?? null) && preg_match('/^[A-Z]{3}$/D', $money['currency']) === 1;
+			return $this->get_money_units($money) !== null;
 		}
 
 		/**
-		 * A money object's value in cents; null where it has none that reads as money.
+		 * A money object's value in its currency's minor units; null where it has none that
+		 * reads as money (no currency, or a value of more decimals than its currency has).
 		 *
 		 * @param mixed $money
 		 */
-		protected function get_money_cents($money): ?int
+		protected function get_money_units($money): ?int
 		{
 			$value = is_array($money) ? ($money['value'] ?? null) : null;
+			$currency = is_array($money) ? ($money['currency'] ?? null) : null;
 
-			return is_string($value) ? $this->parse_cents($value) : null;
+			return is_string($value) && is_string($currency) && preg_match('/^[A-Z]{3}$/D', $currency) === 1 ? $this->parse_units($value, $currency) : null;
 		}
 
 		/**
-		 * Cents as the merchant API v2 writes money: a decimal string with two decimals.
+		 * Minor units as the merchant API v2 writes money: a decimal string of the
+		 * currency's decimals ("1234" of JPY, "25.50" of USD).
 		 */
-		protected function format_cents(int $cents): string
+		protected function format_units(int $units, string $currency): string
 		{
-			return sprintf('%d.%02d', intdiv($cents, 100), $cents % 100);
+			return PaymentHood_Currency_Decimals::format($units, $currency);
 		}
 
 		/**
@@ -3515,9 +3493,14 @@ function paymenthood_init_gateway_class()
 
 			$order_id = (int) $order->get_id();
 
-			// PaymentHood takes whole cents: a total of more decimals is refused, never rounded
-			if ($this->parse_cents($order->get_total()) === null) {
-				$this->log('Payment not started: the order\'s total is not an amount of whole cents', 'error', array('order_id' => $order_id));
+			// PaymentHood takes an amount of its currency's decimals (none for JPY): a total of
+			// more, a fraction of a yen from tax, say, is refused, never rounded
+			if ($this->get_order_total_units($order) === null) {
+				$this->log('Payment not started: the order\'s total has more decimals than its currency takes', 'error', array(
+					'order_id' => $order_id,
+					'total' => (string) $order->get_total(),
+					'currency' => (string) $order->get_currency(),
+				));
 
 				return $this->get_checkout_failure('');
 			}
@@ -3789,8 +3772,8 @@ function paymenthood_init_gateway_class()
 
 		/**
 		 * The order's payment as PaymentHood's merchant API v2 takes it. Every field is one
-		 * the API knows: it refuses an unknown one (400). The order's total is one of whole
-		 * cents (process_payment() checked it).
+		 * the API knows: it refuses an unknown one (400). The order's total is an amount of
+		 * its currency's decimals (process_payment() checked it), sent with exactly them.
 		 */
 		protected function build_payment_request(WC_Order $order): array
 		{
@@ -3816,7 +3799,7 @@ function paymenthood_init_gateway_class()
 			return array(
 				'referenceId' => $order_id,
 				'amount' => array(
-					'value' => $this->format_cents((int) $this->parse_cents($order->get_total())),
+					'value' => $this->format_units((int) $this->get_order_total_units($order), (string) $order->get_currency()),
 					'currency' => (string) $order->get_currency(),
 				),
 				'captureMode' => 'automatic',
@@ -4324,18 +4307,18 @@ function paymenthood_init_gateway_class()
 						return 'indeterminate';
 					}
 
-					$refunded_cents = $this->get_money_cents($refunded);
+					$refunded_units = $this->get_money_units($refunded);
 					$is_partly_refunded = false;
 
-					if ($refunded_cents !== null && $refunded_cents > 0) {
-						$captured_cents = $this->get_money_cents($captured);
+					if ($refunded_units !== null && $refunded_units > 0) {
+						$captured_units = $this->get_money_units($captured);
 
 						// Compared in one currency alone: amounts in two are a person's to judge
-						if ($captured_cents === null || !is_string($refunded['currency'] ?? null) || $refunded['currency'] !== ($captured['currency'] ?? null)) {
+						if ($captured_units === null || !is_string($refunded['currency'] ?? null) || $refunded['currency'] !== ($captured['currency'] ?? null)) {
 							return 'held';
 						}
 
-						if ($refunded_cents >= $captured_cents) {
+						if ($refunded_units >= $captured_units) {
 							return 'refunded';
 						}
 
@@ -4664,10 +4647,10 @@ function paymenthood_init_gateway_class()
 			$payment_id = $payment['paymentId'];
 			$order_status = $order->get_status();
 			$captured = $payment['capturedAmount'] ?? null;
-			$captured_cents = $this->get_money_cents($captured);
+			$captured_units = $this->get_money_units($captured);
 
 			// What was captured, never what was asked for: none told yet is nothing to act on
-			if ($captured_cents === null || !is_string($captured['currency'] ?? null) || $captured['currency'] === '') {
+			if ($captured_units === null || !is_string($captured['currency'] ?? null) || $captured['currency'] === '') {
 				$this->log('Payment not completed: PaymentHood tells no captured amount yet', 'warning', array(
 					'order_id' => $order_id,
 					'payment_id' => $payment_id,
@@ -4676,13 +4659,13 @@ function paymenthood_init_gateway_class()
 				return self::UNCHANGED;
 			}
 
-			$order_cents = $this->parse_cents($order->get_total());
-			$is_covered = $captured['currency'] === (string) $order->get_currency() && $order_cents !== null && $captured_cents >= $order_cents;
+			$order_units = $this->get_order_total_units($order);
+			$is_covered = $captured['currency'] === (string) $order->get_currency() && $order_units !== null && $captured_units >= $order_units;
 			$short_note = $is_covered ? '' : sprintf(
 				/* translators: 1: the amount captured, with its currency, 2: the order's total, with its currency. */
 				__( 'PaymentHood captured %1$s, which does not cover the order’s total of %2$s: the payment does not mark the order paid. Check the order.', 'paymenthood' ),
-				$this->format_cents($captured_cents) . ' ' . $captured['currency'],
-				($order_cents !== null ? $this->format_cents($order_cents) : (string) $order->get_total()) . ' ' . $order->get_currency()
+				$this->format_units($captured_units, $captured['currency']) . ' ' . $captured['currency'],
+				($order_units !== null ? $this->format_units($order_units, (string) $order->get_currency()) : (string) $order->get_total()) . ' ' . $order->get_currency()
 			);
 
 			if ($this->has_recorded_payment($order)) {
@@ -4693,7 +4676,7 @@ function paymenthood_init_gateway_class()
 					return $this->get_note_outcome($this->add_order_note_once($order, $payment_id, 'short', $short_note));
 				}
 
-				$this->keep_capture($order, $captured_cents, $captured['currency']);
+				$this->keep_capture($order, $captured_units, $captured['currency']);
 
 				if ((string) $order->get_transaction_id() !== '') {
 					return self::UNCHANGED;
@@ -4727,7 +4710,7 @@ function paymenthood_init_gateway_class()
 				return self::RETRY;
 			}
 
-			$this->keep_capture($order, $captured_cents, $captured['currency']);
+			$this->keep_capture($order, $captured_units, $captured['currency']);
 
 			// The payment's id is the order's transaction id.
 			if (!$order->payment_complete($payment_id)) {
@@ -4761,13 +4744,13 @@ function paymenthood_init_gateway_class()
 		/**
 		 * The capture verified to pay the order, kept on it: a refund takes back this, whole.
 		 */
-		protected function keep_capture(WC_Order $order, int $captured_cents, string $currency): void
+		protected function keep_capture(WC_Order $order, int $captured_units, string $currency): void
 		{
 			if (
-				(string) $order->get_meta('_paymenthood_captured_amount') !== $this->format_cents($captured_cents)
+				(string) $order->get_meta('_paymenthood_captured_amount') !== $this->format_units($captured_units, $currency)
 				|| (string) $order->get_meta('_paymenthood_captured_currency') !== $currency
 			) {
-				$order->update_meta_data('_paymenthood_captured_amount', $this->format_cents($captured_cents));
+				$order->update_meta_data('_paymenthood_captured_amount', $this->format_units($captured_units, $currency));
 				$order->update_meta_data('_paymenthood_captured_currency', $currency);
 				$order->save_meta_data();
 			}
@@ -4884,7 +4867,7 @@ function paymenthood_init_gateway_class()
 		{
 			$captured = $this->get_money_text($payment['capturedAmount'] ?? null);
 
-			if (($this->get_money_cents($payment['refundedAmount'] ?? null) ?? 0) === 0) {
+			if (($this->get_money_units($payment['refundedAmount'] ?? null) ?? 0) === 0) {
 				return sprintf(
 					/* translators: %s: the amount captured, with its currency. */
 					__( '%s captured', 'paymenthood' ),
@@ -4901,14 +4884,14 @@ function paymenthood_init_gateway_class()
 		}
 
 		/**
-		 * A money object as a note names it: its value with two decimals and its currency,
-		 * or "?" where it does not read as money.
+		 * A money object as a note names it: its value with its currency's decimals and its
+		 * currency ("1234 JPY", "25.50 USD"), or "?" where it does not read as money.
 		 *
 		 * @param mixed $money
 		 */
 		protected function get_money_text($money): string
 		{
-			return $this->is_money($money) ? $this->format_cents((int) $this->get_money_cents($money)) . ' ' . $money['currency'] : '?';
+			return $this->is_money($money) ? $this->format_units((int) $this->get_money_units($money), $money['currency']) . ' ' . $money['currency'] : '?';
 		}
 
 		/**
@@ -5210,7 +5193,10 @@ function paymenthood_init_gateway_class()
 				sprintf(
 					/* translators: %s: formatted order total. */
 					__( 'Order total: %s', 'paymenthood' ),
-					wp_strip_all_tags(wc_price($order->get_total()))
+					html_entity_decode(wp_strip_all_tags(wc_price($order->get_total(), array(
+						'currency' => $order->get_currency(),
+						'decimals' => PaymentHood_Currency_Decimals::of((string) $order->get_currency()),
+					))), ENT_QUOTES | ENT_HTML5)
 				),
 			]));
 
@@ -5242,11 +5228,17 @@ function paymenthood_init_gateway_class()
 				return new WP_Error('invalid_order', __( 'Invalid order ID.', 'paymenthood' ));
 			}
 
-			// The admin's amount as written: PaymentHood refunds whole cents (9.999 is no amount)
-			$amount_cents = $amount !== null ? $this->parse_cents($amount) : null;
+			// The admin's amount as written, in the order's currency's decimals (9.999 of USD, or
+			// 1234.5 of JPY, is no amount)
+			$currency = (string) $order->get_currency();
+			$amount_units = $amount !== null ? $this->parse_units($amount, $currency) : null;
 
-			if ($amount !== null && $amount_cents === null) {
-				return new WP_Error('refund_amount_invalid', __( 'PaymentHood refunds an amount of whole cents: enter it with two decimals at most.', 'paymenthood' ));
+			if ($amount !== null && $amount_units === null) {
+				return new WP_Error('refund_amount_invalid', PaymentHood_Currency_Decimals::of($currency) === 0
+					/* translators: %s: the order's currency, as JPY. */
+					? sprintf(__( 'PaymentHood refunds an amount as its currency has it: %s takes no decimals.', 'paymenthood' ), $currency)
+					/* translators: 1: the order's currency, as USD, 2: the decimals it has, as 2. */
+					: sprintf(__( 'PaymentHood refunds an amount as its currency has it: %1$s takes %2$d decimals at most.', 'paymenthood' ), $currency, PaymentHood_Currency_Decimals::of($currency)));
 			}
 
 			$payment_id = $this->get_order_binding($order)['payment_id'];
@@ -5269,8 +5261,14 @@ function paymenthood_init_gateway_class()
 			// completion: a partial amount is refused here, before anything is asked
 			$kept = $this->get_kept_capture($order);
 
-			if ($kept !== null && ($amount_cents ?? $kept['cents']) !== $kept['cents']) {
-				return $this->get_partial_refund_error($kept['cents']);
+			// A capture in another currency than the order's now (the order edited since) is
+			// none to weigh the amount against, in either currency: refused as not refundable
+			if ($kept !== null && $kept['currency'] !== $currency) {
+				return new WP_Error('paymenthood_refund_paymentNotRefundable', $this->get_refund_messages()['paymentNotRefundable']);
+			}
+
+			if ($kept !== null && ($amount_units ?? $kept['units']) !== $kept['units']) {
+				return $this->get_partial_refund_error($kept['units'], $kept['currency']);
 			}
 
 			// The payment read from PaymentHood, to check it is this order's, captured as kept
@@ -5304,13 +5302,13 @@ function paymenthood_init_gateway_class()
 				);
 			}
 
-			$captured_cents = $this->get_money_cents($captured);
+			$captured_units = $this->get_money_units($captured);
 
-			if ($captured_cents === null || $captured['currency'] !== (string) $order->get_currency()) {
+			if ($captured_units === null || $captured['currency'] !== $currency) {
 				return new WP_Error('paymenthood_refund_paymentNotRefundable', $this->get_refund_messages()['paymentNotRefundable']);
 			}
 
-			if ($kept !== null && ($kept['cents'] !== $captured_cents || $kept['currency'] !== $captured['currency'])) {
+			if ($kept !== null && ($kept['units'] !== $captured_units || $kept['currency'] !== $captured['currency'])) {
 				$this->log('Refund not sent: PaymentHood\'s capture is not the one the order was paid by', 'error', array('order_id' => $order_id));
 
 				return new WP_Error(
@@ -5320,8 +5318,8 @@ function paymenthood_init_gateway_class()
 			}
 
 			// An order paid before its capture was kept: compared with PaymentHood's
-			if (($amount_cents ?? $captured_cents) !== $captured_cents) {
-				return $this->get_partial_refund_error($captured_cents);
+			if (($amount_units ?? $captured_units) !== $captured_units) {
+				return $this->get_partial_refund_error($captured_units, $currency);
 			}
 
 			// Prevent duplicate refund calls
@@ -5379,7 +5377,7 @@ function paymenthood_init_gateway_class()
 			delete_transient($lock_key);
 
 			$refund = is_wp_error($result) ? array() : $result['refund'];
-			$refund_status = is_wp_error($result) ? '' : $this->get_refund_answer_status($result['status'], $refund, $captured_cents, $captured['currency']);
+			$refund_status = is_wp_error($result) ? '' : $this->get_refund_answer_status($result['status'], $refund, $captured_units, $captured['currency']);
 			$heard = is_wp_error($result)
 				? $this->get_problem($result)['status'] > 0 && $this->get_problem($result)['status'] < 500 && $result->get_error_code() !== 'paymenthood_unusable_answer'
 				: $refund_status !== '';
@@ -5395,7 +5393,7 @@ function paymenthood_init_gateway_class()
 				// refund of the whole captured amount that went through is this one, and
 				// WooCommerce records it.
 				if ($this->get_problem($result)['code'] === 'alreadyRefunded') {
-					$whole = $this->find_whole_refund($app, $payment_id, $captured_cents, $captured['currency']);
+					$whole = $this->find_whole_refund($app, $payment_id, $captured_units, $captured['currency']);
 
 					if ($whole !== null) {
 						/* translators: 1: the amount PaymentHood refunded, with its currency, 2: PaymentHood refund ID. */
@@ -5487,7 +5485,7 @@ function paymenthood_init_gateway_class()
 		 *
 		 * @param mixed $refund
 		 */
-		protected function get_refund_answer_status(int $http_status, $refund, int $captured_cents, string $currency): string
+		protected function get_refund_answer_status(int $http_status, $refund, int $captured_units, string $currency): string
 		{
 			$statuses = array(
 				201 => array('succeeded', 'pending'),
@@ -5500,36 +5498,45 @@ function paymenthood_init_gateway_class()
 				return '';
 			}
 
-			return $this->get_money_cents($refund['amount']) === $captured_cents && $refund['amount']['currency'] === $currency ? $status : '';
+			return $this->get_money_units($refund['amount']) === $captured_units && $refund['amount']['currency'] === $currency ? $status : '';
 		}
 
 		/**
-		 * The partial amount's refusal, naming the whole captured amount to enter.
+		 * The partial amount's refusal, naming the whole captured amount to enter, with its
+		 * currency's symbol and decimals (¥1,234, $25.50).
 		 */
-		protected function get_partial_refund_error(int $captured_cents): WP_Error
+		protected function get_partial_refund_error(int $captured_units, string $currency): WP_Error
 		{
+			$whole = wc_price($this->format_units($captured_units, $currency), array(
+				'currency' => $currency,
+				'decimals' => PaymentHood_Currency_Decimals::of($currency),
+			));
+
 			return new WP_Error(
 				'partial_refund_not_supported',
 				sprintf(
 					/* translators: %s: the payment's whole captured amount. */
 					__( 'PaymentHood only supports full refunds. To refund this order, enter the full amount of %s.', 'paymenthood' ),
-					html_entity_decode( wp_strip_all_tags( wc_price( $this->format_cents($captured_cents) ) ), ENT_QUOTES | ENT_HTML5 )
+					html_entity_decode( wp_strip_all_tags( $whole ), ENT_QUOTES | ENT_HTML5 )
 				)
 			);
 		}
 
 		/**
-		 * The capture the order was paid by, as kept at its completion: its cents and its
-		 * currency; null for an order paid before it was kept, or not by a capture.
+		 * The capture the order was paid by, as kept at its completion: its amount in its
+		 * currency's minor units, and its currency; null for an order paid before it was
+		 * kept, or not by a capture.
 		 *
-		 * @return array{cents: int, currency: string}|null
+		 * @return array{units: int, currency: string}|null
 		 */
 		protected function get_kept_capture(WC_Order $order): ?array
 		{
-			$cents = $this->parse_cents((string) $order->get_meta('_paymenthood_captured_amount'));
 			$currency = (string) $order->get_meta('_paymenthood_captured_currency');
+			$units = preg_match('/^[A-Z]{3}$/D', $currency) === 1
+				? $this->parse_units((string) $order->get_meta('_paymenthood_captured_amount'), $currency)
+				: null;
 
-			return $cents !== null && preg_match('/^[A-Z]{3}$/D', $currency) === 1 ? array('cents' => $cents, 'currency' => $currency) : null;
+			return $units !== null ? array('units' => $units, 'currency' => $currency) : null;
 		}
 
 		/**
@@ -5540,10 +5547,7 @@ function paymenthood_init_gateway_class()
 		 */
 		protected function add_refund_note(WC_Order $order, string $payment_id, array $refund, string $status, string $format): void
 		{
-			$cents = $this->get_money_cents($refund['amount'] ?? null);
-			$amount = $cents !== null && is_string($refund['amount']['currency'] ?? null)
-				? $this->format_cents($cents) . ' ' . $refund['amount']['currency']
-				: '?';
+			$amount = $this->get_money_text($refund['amount'] ?? null);
 
 			$this->add_order_note_once($order, $payment_id, 'refund:' . $refund['refundId'] . ':' . $status, sprintf($format, $amount, $refund['refundId']));
 		}
@@ -5553,7 +5557,7 @@ function paymenthood_init_gateway_class()
 		 * amount, in its currency, as PaymentHood lists the payment's refunds; null where
 		 * there is none.
 		 */
-		protected function find_whole_refund(array $app, string $payment_id, int $captured_cents, string $currency): ?array
+		protected function find_whole_refund(array $app, string $payment_id, int $captured_units, string $currency): ?array
 		{
 			$refunds = $this->payment_service->list_refunds($app['app_id'], $app['key'], $payment_id);
 
@@ -5567,7 +5571,7 @@ function paymenthood_init_gateway_class()
 					&& ($refund['status'] ?? null) === 'succeeded'
 					&& is_string($refund['refundId'] ?? null) && $refund['refundId'] !== ''
 					&& ($refund['amount']['currency'] ?? null) === $currency
-					&& $this->get_money_cents($refund['amount'] ?? null) === $captured_cents
+					&& $this->get_money_units($refund['amount'] ?? null) === $captured_units
 				) {
 					return $refund;
 				}
@@ -5733,8 +5737,10 @@ add_action('woocommerce_admin_order_totals_after_total', function($order_id){
     $total_fee = $provider_fee + $app_fee;
 
     if ($total_fee > 0) {
-        $fee_html        = wc_price($total_fee);
-        $net_amount_html = $net_amount !== '' ? wc_price($net_amount) : '';
+        // In the order's currency, the payment's, and in its decimals, whatever the store's own are
+        $price           = array('currency' => $order->get_currency(), 'decimals' => PaymentHood_Currency_Decimals::of((string) $order->get_currency()));
+        $fee_html        = wc_price($total_fee, $price);
+        $net_amount_html = $net_amount !== '' ? wc_price($net_amount, $price) : '';
         include plugin_dir_path(__FILE__) . 'templates/order-fee-rows.php';
     }
 });

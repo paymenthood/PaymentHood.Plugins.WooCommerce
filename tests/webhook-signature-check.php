@@ -253,6 +253,8 @@ function deliver(array $settings, array $headers, string $body, array $setup = a
     $gateway = store($settings);
     // An order an earlier delivery left, for the same event again; else a new one
     World::$orders[42] = $setup['order'] ?? new WC_Order(42, $setup['status'] ?? 'on-hold', $setup['method'] ?? 'paymenthood', array(
+        'total'          => $setup['total'] ?? '25.50',
+        'currency'       => $setup['currency'] ?? 'USD',
         'meta'           => $setup['meta'] ?? binding(),
         'transaction_id' => $setup['transaction_id'] ?? '',
         'date_paid'      => $setup['date_paid'] ?? null,
@@ -638,6 +640,34 @@ check('a capture above the order\'s total: paid', status_changes($answer) === ar
 $answer = after(array('refundedAmount' => array('value' => '25.50', 'currency' => 'USD'), 'readyForFulfillment' => false), 'completed');
 check('captured and refunded whole: refunded, from completed too', status_changes($answer) === array('42 update_status refunded'));
 
+// A yen order: PaymentHood writes yen with no decimals ("1234"), the order keeps two ("1234.00")
+$yenOrder = array('total' => '1234.00', 'currency' => 'JPY');
+$yenPaid = array('amount' => array('value' => '1234', 'currency' => 'JPY'), 'capturedAmount' => array('value' => '1234', 'currency' => 'JPY'),
+    'fees' => array('appFee' => array('value' => '12', 'currency' => 'JPY'), 'providerFee' => array('value' => '50', 'currency' => 'JPY'),
+        'net' => array('value' => '1172', 'currency' => 'JPY'), 'isProviderFeeActual' => false));
+
+$answer = after($yenPaid, 'on-hold', $yenOrder);
+$order  = $answer['order'];
+check('a yen order of 1234.00 captured as "1234" JPY: paid once, the capture kept as "1234" JPY, its fees in yen', $answer['status'] === 200
+    && status_changes($answer) === array('42 payment_complete ' . PAYMENT_ID) && $order->get_status() === 'processing'
+    && $order->get_meta('_paymenthood_captured_amount') === '1234' && $order->get_meta('_paymenthood_captured_currency') === 'JPY'
+    && $order->get_meta('_app_fee') === 12.0 && $order->get_meta('_net_amount') === 1172.0);
+
+$answer = after(array('capturedAmount' => array('value' => '1000', 'currency' => 'JPY')) + $yenPaid, 'pending', $yenOrder);
+check('a yen capture short of the order (1000 of 1234): not paid, on hold, the note naming both in yen',
+    status_changes($answer) === array('42 update_status on-hold')
+    && noted($answer, 'PaymentHood captured 1000 JPY, which does not cover the order’s total of 1234 JPY'));
+
+$answer = after(array('refundedAmount' => array('value' => '234', 'currency' => 'JPY'), 'readyForFulfillment' => false) + $yenPaid, 'processing', $yenOrder);
+check('a yen payment refunded in part ("234" of "1234"): a note, the order unchanged', status_changes($answer) === array()
+    && noted($answer, 'PaymentHood shows 234 JPY of this payment refunded, a part of it'));
+
+$answer = after(array('refundedAmount' => array('value' => '1234', 'currency' => 'JPY'), 'readyForFulfillment' => false) + $yenPaid, 'completed', $yenOrder);
+check('a yen payment refunded whole ("1234"): refunded', status_changes($answer) === array('42 update_status refunded'));
+
+$answer = after(array('capturedAmount' => array('value' => '1234.5', 'currency' => 'JPY')) + $yenPaid, 'on-hold', $yenOrder);
+check('a captured amount of yen with a fraction ("1234.5"), no amount of yen: not read as money, nothing paid', status_changes($answer) === array());
+
 $answer = after(array('refundedAmount' => array('value' => '5.00', 'currency' => 'USD'), 'readyForFulfillment' => false), 'processing');
 check('a part refunded at the provider: a note, the order as it is', status_changes($answer) === array()
     && count(preg_grep('/5\.00 USD of this payment refunded/', notes($answer))) === 1);
@@ -665,6 +695,11 @@ check('its mail says the dispute was lost and the order is marked failed, no mor
     && strpos($answer['mails'][0]['message'] ?? '', 'The dispute (chargeback) of the payment of order #42 was lost (25.50 USD captured): the order is marked failed.') !== false
     && strpos($answer['mails'][0]['message'] ?? '', 'put the order on hold') === false
     && strpos($answer['mails'][0]['message'] ?? '', 'went back') === false);
+
+$answer = after(array('dispute' => array('status' => 'lost', 'reason' => 'fraudulent'), 'readyForFulfillment' => false) + $yenPaid, 'processing', $yenOrder);
+check('a yen order\'s lost dispute: its mail names the capture in yen and the order\'s total with the yen\'s sign, as plain text',
+    strpos($answer['mails'][0]['message'] ?? '', 'was lost (1234 JPY captured)') !== false
+    && strpos($answer['mails'][0]['message'] ?? '', 'Order total: ¥1,234') !== false && strpos($answer['mails'][0]['message'] ?? '', '&yen;') === false);
 
 $answer = after(array('dispute' => array('status' => 'won', 'reason' => 'fraudulent')));
 check('a dispute won, ready to fulfil: paid', status_changes($answer) === array('42 payment_complete ' . PAYMENT_ID));

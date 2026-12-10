@@ -4,7 +4,7 @@ Tags: payment, woocommerce, payment gateway, checkout, paymenthood
 Requires at least: 6.0
 Tested up to: 7.0
 Requires PHP: 8.0
-Stable tag: 1.2.2
+Stable tag: 1.2.3
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -42,7 +42,7 @@ https://www.paymenthood.com/integrations/woocommerce/
 
 = Does PaymentHood support partial refunds? =
 
-No. PaymentHood refunds a payment's whole captured amount only. Attempting a partial refund, or an amount of more decimals than whole cents, returns an error naming the amount to enter, and no refund is sent to PaymentHood.
+No. PaymentHood refunds a payment's whole captured amount only. Attempting a partial refund, or an amount of more decimals than the order's currency has (two for USD, none for JPY), returns an error naming the amount to enter, and no refund is sent to PaymentHood.
 
 = What does a refund need? =
 
@@ -100,6 +100,9 @@ By using this plugin you agree to PaymentHood's Terms of Service and Privacy Pol
 
 == Changelog ==
 
+= 1.2.3 =
+* An order in a currency whose amounts have other than two decimals, such as Japanese yen (JPY) or Kuwaiti dinar (KWD), pays: its amount is sent in the currency's own decimals (1500 yen, not 1500.00, which PaymentHood refuses), and refunds and the amounts PaymentHood answers go the same way. Two-decimal currencies, USD and EUR among them, are as before.
+
 = 1.2.2 =
 * Disconnect retires each of the store's two keys at PaymentHood, after ending its shop's events, so the keys the store forgets work nowhere. Where PaymentHood can't be reached, or does not confirm it, the store is disconnected all the same, and the settings page tells you to revoke the key in the PaymentHood console if it is still active, with a link to its shop's page; a shop's events not confirmed stopped are named apart. A connection another admin saved meanwhile is kept. A connect to another project, or to the same one again, retires the keys of the connection it replaced in the same way, once the new connection is saved: a connect that fails leaves the old one working.
 * Connecting to a closed project now says the project is closed, as PaymentHood names the error, where it said only that the connection could not be completed.
@@ -148,6 +151,9 @@ By using this plugin you agree to PaymentHood's Terms of Service and Privacy Pol
 For the full version history, see changelog.txt.
 
 == Upgrade Notice ==
+
+= 1.2.3 =
+Orders in yen and other currencies of other than two decimals now pay.
 
 = 1.2.2 =
 Disconnect, and a connect to another project, retire the store's old keys at PaymentHood, and tell you of a key they could not retire, to revoke in the console.

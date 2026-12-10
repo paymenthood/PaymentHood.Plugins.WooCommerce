@@ -168,20 +168,40 @@ check('a guest: the order\'s own id stands for them ("guest-42"), the same on ev
     && ($guest['email'] ?? '') === 'ada@example.com');
 
 foreach (array(
-    'USD 25.5'          => array('25.5', 'USD', '25.50'),
-    'USD 10'            => array('10', 'USD', '10.00'),
-    'JPY 1000'          => array('1000', 'JPY', '1000.00'),
-    'USD 25.5 (a float)' => array(25.5, 'USD', '25.50'),
+    'USD 12.50'                             => array('12.50', 'USD', '12.50'),
+    'USD 25.5'                              => array('25.5', 'USD', '25.50'),
+    'USD 10'                                => array('10', 'USD', '10.00'),
+    'USD 25.5 (a float)'                    => array(25.5, 'USD', '25.50'),
+    'USD 25.500 (a shop of three decimals)' => array('25.500', 'USD', '25.50'),
+    'JPY 1234'                              => array('1234', 'JPY', '1234'),
+    'JPY 1234.00 (a shop of two decimals)'  => array('1234.00', 'JPY', '1234'),
+    'JPY 1234 (a float)'                    => array(1234.0, 'JPY', '1234'),
+    'KRW 50000'                             => array('50000.00', 'KRW', '50000'),
+    'KWD 1.5'                               => array('1.5', 'KWD', '1.500'),
+    'EUR 7'                                 => array('7', 'EUR', '7.00'),
 ) as $what => [$total, $currency, $value]) {
     $run = pay($settings, array('total' => $total, 'currency' => $currency), made());
-    check("an order of $what is sent with two decimals, as \"$value\" $currency, as PaymentHood takes every currency",
+    check("an order of $what is sent with its currency's own decimals, as \"$value\" $currency",
         ($run['requests'][0]['body']['amount'] ?? null) === array('value' => $value, 'currency' => $currency));
 }
 
-foreach (array('9.999', '10.001', '-5.00', '1e3') as $total) {
-    $run = pay($settings, array('total' => $total), made());
-    check("an order of $total, no amount of whole cents: refused, never rounded, nothing sent", told($run, COULD_NOT_START) && $run['calls'] === array());
+foreach (array(
+    'USD 9.999'            => array('9.999', 'USD'),
+    'USD 10.001'           => array('10.001', 'USD'),
+    'USD -5.00'            => array('-5.00', 'USD'),
+    'USD 1e3'              => array('1e3', 'USD'),
+    'JPY 1234.56 (a yen fraction from tax)' => array('1234.56', 'JPY'),
+    'JPY 1234.5'           => array('1234.5', 'JPY'),
+    'JPY 1234.5 (a float)' => array(1234.5, 'JPY'),
+    'KWD 1.5005'           => array('1.5005', 'KWD'),
+) as $what => [$total, $currency]) {
+    $run = pay($settings, array('total' => $total, 'currency' => $currency), made());
+    check("an order of $what, no amount of its currency's decimals: refused, never rounded, nothing sent", told($run, COULD_NOT_START)
+        && $run['calls'] === array() && $run['order']->get_status() === 'pending');
 }
+
+check('and the log says why, with the total and its currency', preg_grep('/^Payment not started: the order\'s total has more decimals than its currency takes .*"total":"1234\.56","currency":"JPY"/',
+    $logLines) !== array());
 
 World::reset();
 $withTunnel = static function () use ($settings): array {
@@ -201,8 +221,8 @@ $run = pay($settings, array(), made(), array('publicBase' => 'https://tunnel.exa
 check('a site whose home is http, its checkout forced to https: the payer still comes back to its public address',
     ($run['requests'][0]['body']['returnUrl'] ?? '') === 'https://tunnel.example/checkout/order-received/42/?key=wc_order_k3y');
 
-/** parse_cents() of a gateway, on a PHP whose int holds $max at most. */
-function cents($amount, int $max = PHP_INT_MAX): ?int
+/** parse_units() of a gateway, in $currency, on a PHP whose int holds $max at most. */
+function units($amount, string $currency = 'USD', int $max = PHP_INT_MAX): ?int
 {
     global $settings;
 
@@ -216,27 +236,48 @@ function cents($amount, int $max = PHP_INT_MAX): ?int
             parent::__construct();
         }
 
-        public function cents($amount): ?int
+        public function units($amount, string $currency): ?int
         {
-            return $this->parse_cents($amount);
+            return $this->parse_units($amount, $currency);
         }
 
-        protected function get_max_cents(): int
+        protected function get_max_units(): int
         {
             return $this->max;
         }
     };
 
-    return $gateway->cents($amount);
+    return $gateway->units($amount, $currency);
 }
 
-check('amounts are read as given: "25.50", "25.5", 25.5 and 10.0 are whole cents', cents('25.50') === 2550 && cents('25.5') === 2550
-    && cents(25.5) === 2550 && cents(10.0) === 1000 && cents(19.99) === 1999 && cents(7) === 700);
-check('never rounded first: 9.999 and 0.1 + 0.2 as floats, " 25.50" with a space, are no amount', cents(9.999) === null && cents(0.1 + 0.2) === null
-    && cents(' 25.50') === null && cents('25.50 ') === null && cents(-5) === null);
-check('the largest amount of 13 digits and two decimals on 64-bit PHP', cents('9999999999999.99') === 999999999999999);
-check('on 32-bit PHP, no more cents than its int holds: 21474836.47 is, 21474836.48 is refused', cents('21474836.47', 2147483647) === 2147483647
-    && cents('21474836.48', 2147483647) === null && cents('100000000.00', 2147483647) === null);
+check('amounts are read as given: "25.50", "25.5", 25.5 and 10.0 are whole cents', units('25.50') === 2550 && units('25.5') === 2550
+    && units(25.5) === 2550 && units(10.0) === 1000 && units(19.99) === 1999 && units(7) === 700);
+check('never rounded first: 9.999 and 0.1 + 0.2 as floats, " 25.50" with a space, are no amount', units(9.999) === null && units(0.1 + 0.2) === null
+    && units(' 25.50') === null && units('25.50 ') === null && units(-5) === null);
+check('the largest amount of 13 digits and two decimals on 64-bit PHP', units('9999999999999.99') === 999999999999999);
+check('on 32-bit PHP, no more cents than its int holds: 21474836.47 is, 21474836.48 is refused', units('21474836.47', 'USD', 2147483647) === 2147483647
+    && units('21474836.48', 'USD', 2147483647) === null && units('100000000.00', 'USD', 2147483647) === null);
+check('in the currency\'s own minor unit: "1234" and "1234.00" of JPY are 1234 yen, "1.5" of KWD 1500 fils, "25.500" of USD 2550 cents',
+    units('1234', 'JPY') === 1234 && units('1234.00', 'JPY') === 1234 && units(1234.0, 'JPY') === 1234 && units('1.5', 'KWD') === 1500
+    && units('25.500') === 2550 && units('0.0001', 'CLF') === 1);
+check('a fraction its currency does not have is no amount: 1234.5 and 1234.01 of JPY, 1.0005 of KWD, never rounded',
+    units('1234.5', 'JPY') === null && units('1234.01', 'JPY') === null && units(1234.5, 'JPY') === null && units('1.0005', 'KWD') === null);
+
+section('Each currency\'s decimals, as PaymentHood\'s own table (ISO 4217) has them');
+
+$decimals = array();
+
+foreach (array('USD', 'EUR', 'GBP', 'JPY', 'jpy', ' JPY ', 'KRW', 'CLP', 'VND', 'XOF', 'BHD', 'KWD', 'TND', 'CLF', 'UYW', 'XYZ') as $code) {
+    $decimals[$code] = PaymentHood_Currency_Decimals::of($code);
+}
+
+check('two for USD, EUR, GBP and an unknown code; none for JPY (in any case or with spaces), KRW, CLP, VND and XOF; three for BHD, KWD and TND; four for CLF and UYW',
+    $decimals === array('USD' => 2, 'EUR' => 2, 'GBP' => 2, 'JPY' => 0, 'jpy' => 0, ' JPY ' => 0, 'KRW' => 0, 'CLP' => 0, 'VND' => 0, 'XOF' => 0,
+        'BHD' => 3, 'KWD' => 3, 'TND' => 3, 'CLF' => 4, 'UYW' => 4, 'XYZ' => 2));
+check('written with exactly its decimals: 1234 yen "1234", 1250 cents "12.50", 5 cents "0.05", 1500 fils "1.500", 1 of CLF "0.0001"',
+    PaymentHood_Currency_Decimals::format(1234, 'JPY') === '1234' && PaymentHood_Currency_Decimals::format(1250, 'USD') === '12.50'
+    && PaymentHood_Currency_Decimals::format(5, 'USD') === '0.05' && PaymentHood_Currency_Decimals::format(1500, 'KWD') === '1.500'
+    && PaymentHood_Currency_Decimals::format(1, 'CLF') === '0.0001' && PaymentHood_Currency_Decimals::format(0, 'JPY') === '0');
 
 // ---------------------------------------------------------------------------------------------------------------------
 section('A try again goes on with the order\'s own payment, never another');
@@ -446,6 +487,16 @@ foreach (array(
     check("a payment of $what under the order's reference: not the order's, the could-not-start notice, nothing bound",
         told($run, COULD_NOT_START) && $run['calls'] === array('POST ' . PAYMENTS, $lookup) && $run['changes'] === array());
 }
+
+$run = pay($settings, array('total' => '1234.00', 'currency' => 'JPY'), array(
+    'POST ' . PAYMENTS => array($conflict),
+    $lookup            => array(array(200, array('payments' => array(open_payment(array('status' => 'pending',
+        'amount' => array('value' => '1234', 'currency' => 'JPY')))), 'nextPageToken' => null))),
+    'POST ' . SESSIONS => array(array(201, session())),
+));
+check('a yen order of 1234.00, its payment read back as PaymentHood writes yen ("1234"): the order\'s, bound, and the payer sent to it',
+    ($run['requests'][0]['body']['amount'] ?? null) === array('value' => '1234', 'currency' => 'JPY')
+    && $run['result']['redirect'] === SESSION_URL && $run['order']->get_meta('_payment_service_payment_id') === PAYMENT_ID);
 
 $run = pay($settings, array(), array('POST ' . PAYMENTS => array($conflict), $lookup => array(array(200, array('payments' => array())))));
 check('no payment found under the taken reference: the could-not-start notice', told($run, COULD_NOT_START) && $run['changes'] === array());

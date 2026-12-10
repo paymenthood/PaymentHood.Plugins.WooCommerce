@@ -555,9 +555,13 @@ namespace {
         return trim(strip_tags((string) $text));
     }
 
-    function wc_price($amount)
+    /** An amount with its currency's symbol, as WooCommerce writes it (an entity), and the shop's two decimals unless asked. */
+    function wc_price($amount, $args = array())
     {
-        return '<span class="amount">$' . number_format((float) $amount, 2) . '</span>';
+        $currency = ($args['currency'] ?? '') !== '' ? $args['currency'] : World::$storeCurrency;
+        $symbol = array('USD' => '&#36;', 'EUR' => '&euro;', 'JPY' => '&yen;', 'KWD' => '&#x62f;.&#x643;')[$currency] ?? $currency;
+
+        return '<span class="amount">' . $symbol . number_format((float) $amount, (int) ($args['decimals'] ?? 2)) . '</span>';
     }
 
     function current_time($type)

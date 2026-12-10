@@ -41,8 +41,8 @@ function kept(string $value = '25.50', string $currency = 'USD'): array
 
 /**
  * process_refund() of order 42, bound to PAYMENT_ID and paid by a capture of 25.50 USD, with the refund answered as
- * $reply says ($reply['url']: another refunds address). $setup: the order's total and meta, its kept capture (none:
- * an empty array), the payment's address and the payment PaymentHood answers, and failNotes.
+ * $reply says ($reply['url']: another refunds address). $setup: the order's total, currency and meta, its kept capture
+ * (none: an empty array), the payment's address and the payment PaymentHood answers, and failNotes.
  */
 function refund_order(array $settings, $amount, array $reply, array $setup = array(), string $reason = 'Damaged in transit'): array
 {
@@ -51,8 +51,9 @@ function refund_order(array $settings, $amount, array $reply, array $setup = arr
     $gateway = store($settings);
     World::$failNotes = $setup['failNotes'] ?? false;
     World::$orders[42] = new WC_Order(42, 'processing', 'paymenthood', array(
-        'total' => $setup['total'] ?? '25.50',
-        'meta'  => ($setup['meta'] ?? array()) + binding() + ($setup['kept'] ?? kept()),
+        'total'    => $setup['total'] ?? '25.50',
+        'currency' => $setup['currency'] ?? 'USD',
+        'meta'     => ($setup['meta'] ?? array()) + binding() + ($setup['kept'] ?? kept()),
     ));
 
     $read = $setup['read'] ?? array(200, payment());
@@ -172,6 +173,54 @@ check('an order paid before its capture was kept: the amount compared with Payme
 
 $run = refund_order($settings, '25.50', array(201, refund('succeeded')), array('kept' => array()));
 check('and its whole capture refunded', $run['result'] === true);
+
+// ---------------------------------------------------------------------------------------------------------------------
+section('A yen order: its whole capture, in yen, which have no decimals');
+
+$yen = array('total' => '1234.00', 'currency' => 'JPY', 'kept' => kept('1234', 'JPY'), 'read' => array(200, payment(array(
+    'amount' => array('value' => '1234', 'currency' => 'JPY'), 'capturedAmount' => array('value' => '1234', 'currency' => 'JPY')))));
+$yenRefund = refund('succeeded', array('amount' => array('value' => '1234', 'currency' => 'JPY')));
+
+foreach (array('"1234"' => '1234', '"1234.00" (a shop of two decimals)' => '1234.00', 'no amount (the whole payment)' => null) as $what => $written) {
+    $run = refund_order($settings, $written, array(201, $yenRefund), $yen);
+    check("$what of a capture of 1234 yen: refunded, PaymentHood's \"1234\" read as the whole capture, the note says 1234 JPY", $run['result'] === true
+        && $run['calls'] === $sent && array_keys(refund_post($run)['body'] ?? array()) === array('referenceId', 'reason')
+        && preg_grep('/^42 add_order_note Refunded 1234 JPY through PaymentHood \(refund 06ABQ5R2PZK8M1TD\)\.$/', $run['changes']) !== array());
+}
+
+$run = refund_order($settings, '1000', array(201, $yenRefund), $yen);
+check('a part of it (1000 of 1234 yen): refused with the whole amount to enter in yen, "¥1,234", before any call', refused_with($run, '¥1,234.')
+    && !refused_with($run, '1,234.00') && $run['result']->get_error_code() === 'partial_refund_not_supported' && $run['calls'] === array());
+
+foreach (array('1234.5', '1233.99', '0.5') as $written) {
+    $run = refund_order($settings, $written, array(201, $yenRefund), $yen);
+    check("an amount written \"$written\" of a yen order: no amount of yen, refused before anything is asked, as JPY takes no decimals",
+        $run['result'] instanceof WP_Error && $run['result']->get_error_code() === 'refund_amount_invalid' && refused_with($run, 'JPY takes no decimals')
+        && $run['calls'] === array());
+}
+
+$run = refund_order($settings, '1234', array(201, $yenRefund), array('kept' => kept('1234.00', 'JPY')) + $yen);
+check('a capture kept as "1234.00" of JPY (as earlier versions kept every currency with two decimals): the same 1234 yen, refunded', $run['result'] === true);
+
+$run = refund_order($settings, '1234', array(201, $yenRefund), array('kept' => array()) + $yen);
+check('a yen order paid before its capture was kept: compared with PaymentHood\'s "1234", refunded', $run['result'] === true && $run['calls'] === $sent);
+
+$run = refund_order($settings, '1234', array(201, refund('succeeded', array('amount' => array('value' => '12.34', 'currency' => 'JPY')))), $yen);
+check('a refund answered as "12.34" JPY: no refund of the capture, the outcome not known, the next try sends it again',
+    $run['result'] instanceof WP_Error && $run['result']->get_error_code() === 'paymenthood_refund_unknown');
+
+$kwd = array('total' => '12.345', 'currency' => 'KWD', 'kept' => kept('12.345', 'KWD'), 'read' => array(200, payment(array(
+    'amount' => array('value' => '12.345', 'currency' => 'KWD'), 'capturedAmount' => array('value' => '12.345', 'currency' => 'KWD')))));
+$run = refund_order($settings, '12.345', array(201, refund('succeeded', array('amount' => array('value' => '12.345', 'currency' => 'KWD')))), $kwd);
+check('a dinar order of 12.345 (three decimals): refunded whole, the note says 12.345 KWD', $run['result'] === true
+    && preg_grep('/^42 add_order_note Refunded 12\.345 KWD through PaymentHood/', $run['changes']) !== array());
+$run = refund_order($settings, '12.3456', array(201, refund('succeeded')), $kwd);
+check('and 12.3456 of it refused, as KWD takes 3 decimals at most', refused_with($run, 'KWD takes 3 decimals at most') && $run['calls'] === array());
+
+$run = refund_order($settings, '1234', array(201, $yenRefund), array('currency' => 'USD') + $yen);
+check('an order whose currency was edited since its capture (yen kept, the order in USD now): refused as not refundable, before any'
+    . ' amount is weighed or anything asked', $run['result'] instanceof WP_Error
+    && $run['result']->get_error_code() === 'paymenthood_refund_paymentNotRefundable' && $run['calls'] === array());
 
 // ---------------------------------------------------------------------------------------------------------------------
 section('The payment read from PaymentHood, to check it is the order\'s, captured as kept');
